@@ -68,6 +68,27 @@ class SpreadConfig:
     op3: int = 100
 
     mtf_alerts_enabled: bool = False
+    mtf_alert_lvl1: bool = True
+    mtf_alert_lvl2: bool = True
+    mtf_alert_lvl3: bool = True
+
+    def is_mtf_level_enabled(self, level: int) -> bool:
+        if not self.mtf_alerts_enabled:
+            return False
+        if level == 1:
+            return bool(self.mtf_alert_lvl1)
+        if level == 2:
+            return bool(self.mtf_alert_lvl2)
+        if level == 3:
+            return bool(self.mtf_alert_lvl3)
+        return False
+
+    @property
+    def has_any_mtf_alert_enabled(self) -> bool:
+        return bool(
+            self.mtf_alerts_enabled
+            and (self.mtf_alert_lvl1 or self.mtf_alert_lvl2 or self.mtf_alert_lvl3)
+        )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SpreadConfig:

@@ -71,6 +71,9 @@ def default_pane_config(
         "op2": 50,
         "op3": 100,
         "mtf_alerts_enabled": False,
+        "mtf_alert_lvl1": True,
+        "mtf_alert_lvl2": True,
+        "mtf_alert_lvl3": True,
     }
 
 

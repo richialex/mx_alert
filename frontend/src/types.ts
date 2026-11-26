@@ -82,6 +82,9 @@ export interface SpreadConfig {
   op3: number;
 
   mtf_alerts_enabled: boolean;
+  mtf_alert_lvl1?: boolean;
+  mtf_alert_lvl2?: boolean;
+  mtf_alert_lvl3?: boolean;
 }
 
 export interface PaneInfo {

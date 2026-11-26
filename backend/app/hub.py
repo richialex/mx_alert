@@ -22,6 +22,24 @@ from .telegram_bot import TelegramNotifier
 logger = logging.getLogger(__name__)
 
 
+def format_mtf_signal_messages(pair: str, direction: str, level: int, last_px: float) -> tuple[str, str]:
+    """Build strength-coded Telegram HTML message and UI toast text for MTF level transitions."""
+    if level >= 3:
+        icon, strength, short = "🔴🚨", "МАКСИМАЛЬНЫЙ", "максимальный"
+    elif level == 2:
+        icon, strength, short = "🟠🔥", "СИЛЬНЫЙ", "сильный"
+    else:
+        icon, strength, short = "🟡", "СЛАБЫЙ", "слабый"
+    arrow = "▲ ВВЕРХ" if direction == "up" else "▼ ВНИЗ"
+    tg_msg = (
+        f"{icon} <b>{strength} MTF-сигнал (Ур. {level}) — {pair}</b>\n"
+        f"Направление: <b>{arrow}</b> (все активные ТФ за BB {level})\n"
+        f"Спред: <b>{last_px:.4f}</b>"
+    )
+    toast_msg = f"{icon} {pair}: {short} MTF {arrow} ур.{level} ({last_px:.4f})"
+    return tg_msg, toast_msg
+
+
 class SpreadHub:
     """Coordinates market streams, spread computation, alert checking, and WS broadcast."""
 
@@ -400,7 +418,7 @@ class SpreadHub:
                         continue
                     cfg = SpreadConfig.from_dict(pane.config)
                     has_ws = bool(self._ws_clients.get(pane.user_id))
-                    if not has_ws and not cfg.mtf_alerts_enabled:
+                    if not has_ws and not cfg.has_any_mtf_alert_enabled:
                         # No UI viewer and MTF alerts disabled — recompute only on demand
                         self._snapshots.pop(pid, None)
                         continue
@@ -418,21 +436,27 @@ class SpreadHub:
                             )
                         )
 
-                    if cfg.mtf_alerts_enabled and snapshot.get("transitions") and snapshot["candles"]:
-                        last_px = snapshot.get("lastPrice")
-                        bar_ts = snapshot["candles"][-1]["time"]
-                        user = self._db.get_user(pane.user_id)
-                        chat_id = user.telegram_id if user else None
-                        for tr in snapshot["transitions"]:
-                            sig_key = (bar_ts, tr["direction"], tr["level"])
+                    if cfg.has_any_mtf_alert_enabled and snapshot.get("transitions") and snapshot["candles"]:
+                        enabled_trs = [
+                            tr
+                            for tr in snapshot["transitions"]
+                            if cfg.is_mtf_level_enabled(int(tr["level"]))
+                        ]
+                        if enabled_trs:
+                            top_tr = max(enabled_trs, key=lambda t: int(t["level"]))
+                            lvl = int(top_tr["level"])
+                            direction = str(top_tr["direction"])
+                            last_px = float(snapshot.get("lastPrice") or 0.0)
+                            bar_ts = snapshot["candles"][-1]["time"]
+                            sig_key = (bar_ts, direction, lvl)
                             if self._last_mtf_sig.get(pane.id) != sig_key:
                                 self._last_mtf_sig[pane.id] = sig_key
-                                arrow = "▲ ВВЕРХ" if tr["direction"] == "up" else "▼ ВНИЗ"
-                                msg_text = (
-                                    f"📊 <b>MTF {cfg.instrument1}/{cfg.instrument2}</b>: "
-                                    f"{arrow} уровень {tr['level']} (все активные ТФ за BB {tr['level']}), "
-                                    f"спред: <b>{last_px:.4f}</b>"
+                                pair_label = f"{cfg.instrument1}/{cfg.instrument2}"
+                                msg_text, toast_text = format_mtf_signal_messages(
+                                    pair_label, direction, lvl, last_px
                                 )
+                                user = self._db.get_user(pane.user_id)
+                                chat_id = user.telegram_id if user else None
                                 tg_messages.append((chat_id, msg_text))
                                 if has_ws:
                                     events_to_emit.append(
@@ -441,8 +465,8 @@ class SpreadHub:
                                             {
                                                 "type": "mtf_signal",
                                                 "paneId": pane.id,
-                                                "pair": f"{cfg.instrument1}/{cfg.instrument2}",
-                                                "message": f"MTF {cfg.instrument1}/{cfg.instrument2}: {arrow} ур.{tr['level']} ({last_px:.4f})",
+                                                "pair": pair_label,
+                                                "message": toast_text,
                                             },
                                         )
                                     )

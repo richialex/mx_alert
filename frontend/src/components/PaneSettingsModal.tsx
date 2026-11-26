@@ -19,7 +19,12 @@ const TF_OPTIONS = [
 ];
 
 export const PaneSettingsModal: React.FC<Props> = ({ pane, onClose, onSave }) => {
-  const [form, setForm] = useState<SpreadConfig>({ ...pane.config });
+  const [form, setForm] = useState<SpreadConfig>({
+    ...pane.config,
+    mtf_alert_lvl1: pane.config.mtf_alert_lvl1 ?? true,
+    mtf_alert_lvl2: pane.config.mtf_alert_lvl2 ?? true,
+    mtf_alert_lvl3: pane.config.mtf_alert_lvl3 ?? true,
+  });
   const [saving, setSaving] = useState(false);
 
   const set = <K extends keyof SpreadConfig>(key: K, value: SpreadConfig[K]) => {
@@ -229,9 +234,37 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, onClose, onSave }) =>
                   checked={form.mtf_alerts_enabled}
                   onChange={(e) => set('mtf_alerts_enabled', e.target.checked)}
                 />
-                <span>Слать авто-сигналы MTF (ур. 1–3) в Telegram</span>
+                <span>Слать авто-сигналы MTF в Telegram</span>
               </label>
             </div>
+            {form.mtf_alerts_enabled && (
+              <div className="mtf-levels-row">
+                <label className="checkbox-inline">
+                  <input
+                    type="checkbox"
+                    checked={form.mtf_alert_lvl1 ?? true}
+                    onChange={(e) => set('mtf_alert_lvl1', e.target.checked)}
+                  />
+                  <span>🟡 Ур. 1 (слабый)</span>
+                </label>
+                <label className="checkbox-inline">
+                  <input
+                    type="checkbox"
+                    checked={form.mtf_alert_lvl2 ?? true}
+                    onChange={(e) => set('mtf_alert_lvl2', e.target.checked)}
+                  />
+                  <span>🟠 Ур. 2 (сильный)</span>
+                </label>
+                <label className="checkbox-inline">
+                  <input
+                    type="checkbox"
+                    checked={form.mtf_alert_lvl3 ?? true}
+                    onChange={(e) => set('mtf_alert_lvl3', e.target.checked)}
+                  />
+                  <span>🔴 Ур. 3 (максимальный)</span>
+                </label>
+              </div>
+            )}
             <div className="grid-3">
               <label className="field">
                 <span>Ур. 1 (%)</span>

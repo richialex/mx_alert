@@ -797,6 +797,16 @@ body,
   flex-wrap: wrap;
 }
 
+.mtf-levels-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 8px 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
 .checkbox-inline {
   display: inline-flex;
   align-items: center;

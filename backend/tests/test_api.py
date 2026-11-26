@@ -132,6 +132,23 @@ def test_api_workspace_snapshot_and_alerts(tmp_path: Path):
 
         pane_id = spread_pane["id"]
 
+        # Persist per-level MTF Telegram alert flags
+        r_mtf_cfg = client.put(
+            f"/api/panes/{pane_id}",
+            json={
+                "mtf_alerts_enabled": True,
+                "mtf_alert_lvl1": False,
+                "mtf_alert_lvl2": True,
+                "mtf_alert_lvl3": True,
+            },
+        )
+        assert r_mtf_cfg.status_code == 200
+        mtf_cfg = r_mtf_cfg.json()["pane"]["config"]
+        assert mtf_cfg["mtf_alerts_enabled"] is True
+        assert mtf_cfg["mtf_alert_lvl1"] is False
+        assert mtf_cfg["mtf_alert_lvl2"] is True
+        assert mtf_cfg["mtf_alert_lvl3"] is True
+
         # Create alert above current price with custom style, update price (preserves style), update style, then delete
         target_price = float(snap["lastPrice"]) + 1.5
         r_alert = client.post(
@@ -347,3 +364,25 @@ def test_candle_cache_and_hub_delta_fetch(tmp_path: Path):
 
     asyncio.run(scenario())
     cache.close()
+
+
+def test_mtf_alert_level_filtering_and_formatting():
+    from app.hub import format_mtf_signal_messages
+    from app.spread_engine import SpreadConfig
+
+    cfg_off = SpreadConfig(mtf_alerts_enabled=False, mtf_alert_lvl1=True, mtf_alert_lvl2=True, mtf_alert_lvl3=True)
+    assert cfg_off.has_any_mtf_alert_enabled is False
+    assert cfg_off.is_mtf_level_enabled(2) is False
+
+    cfg = SpreadConfig(mtf_alerts_enabled=True, mtf_alert_lvl1=False, mtf_alert_lvl2=True, mtf_alert_lvl3=True)
+    assert cfg.has_any_mtf_alert_enabled is True
+    assert cfg.is_mtf_level_enabled(1) is False
+    assert cfg.is_mtf_level_enabled(2) is True
+    assert cfg.is_mtf_level_enabled(3) is True
+
+    tg1, toast1 = format_mtf_signal_messages("TATN/TATNP", "up", 1, 102.5)
+    tg2, toast2 = format_mtf_signal_messages("TATN/TATNP", "down", 2, 101.25)
+    tg3, toast3 = format_mtf_signal_messages("TATN/TATNP", "up", 3, 104.0)
+    assert "СЛАБЫЙ" in tg1 and "🟡" in toast1
+    assert "СИЛЬНЫЙ" in tg2 and "🟠🔥" in tg2 and "сильный" in toast2
+    assert "МАКСИМАЛЬНЫЙ" in tg3 and "🔴🚨" in tg3 and "максимальный" in toast3

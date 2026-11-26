@@ -8,6 +8,7 @@ import {
   ISeriesApi,
   LineData,
   LineStyle,
+  TickMarkType,
   Time,
 } from 'lightweight-charts';
 import {
@@ -159,6 +160,34 @@ function toChartLineStyle(style?: 'solid' | 'dashed' | 'dotted'): LineStyle {
   if (style === 'solid') return LineStyle.Solid;
   if (style === 'dotted') return LineStyle.Dotted;
   return LineStyle.Dashed;
+}
+
+const RU_MONTHS_SHORT = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+const pad2 = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+
+function formatLocalCrosshairTime(time: Time): string {
+  if (typeof time !== 'number') return String(time);
+  const d = new Date(time * 1000);
+  return `${pad2(d.getDate())}.${pad2(d.getMonth() + 1)}.${String(d.getFullYear()).slice(-2)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function formatLocalTickMark(time: Time, tickMarkType: TickMarkType): string | null {
+  if (typeof time !== 'number') return null;
+  const d = new Date(time * 1000);
+  switch (tickMarkType) {
+    case TickMarkType.Year:
+      return String(d.getFullYear());
+    case TickMarkType.Month:
+      return RU_MONTHS_SHORT[d.getMonth()];
+    case TickMarkType.DayOfMonth:
+      return `${pad2(d.getDate())} ${RU_MONTHS_SHORT[d.getMonth()]}`;
+    case TickMarkType.Time:
+      return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    case TickMarkType.TimeWithSeconds:
+      return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+    default:
+      return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
 }
 
 function formatLevel(
@@ -336,9 +365,11 @@ export const SpreadChartPane: React.FC<Props> = ({
         borderColor: '#242d3d',
         timeVisible: true,
         secondsVisible: false,
+        tickMarkFormatter: formatLocalTickMark,
       },
       localization: {
         locale: 'ru-RU',
+        timeFormatter: formatLocalCrosshairTime,
       },
     });
 
