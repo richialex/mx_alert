@@ -155,7 +155,13 @@ def create_app(
             await hub.shutdown()
             db.close()
 
-    app = FastAPI(title="Spread MTF Terminal", lifespan=lifespan)
+    app = FastAPI(
+        title="Spread MTF Terminal",
+        lifespan=lifespan,
+        docs_url="/docs" if settings.allow_dev_auth else None,
+        redoc_url="/redoc" if settings.allow_dev_auth else None,
+        openapi_url="/openapi.json" if settings.allow_dev_auth else None,
+    )
 
     app.add_middleware(
         CORSMiddleware,
@@ -165,29 +171,40 @@ def create_app(
         allow_headers=["*"],
     )
 
-    def _set_session_cookie(response: Response, user_id: str) -> None:
+    def _is_https_request(request: Request) -> bool:
+        forwarded_proto = request.headers.get("x-forwarded-proto", "")
+        if forwarded_proto:
+            return forwarded_proto.split(",")[0].strip().lower() == "https"
+        return request.url.scheme == "https"
+
+    def _set_session_cookie(request: Request, response: Response, user_id: str) -> None:
         token = create_session_token(user_id, settings.session_secret)
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
             value=token,
             httponly=True,
             samesite="lax",
+            secure=_is_https_request(request),
             max_age=30 * 24 * 3600,
         )
 
     @app.get("/api/health")
     async def health(request: Request) -> dict[str, Any]:
-        hub: SpreadHub = request.app.state.hub
-        notifier: TelegramNotifier = request.app.state.notifier
-        return {
+        payload: dict[str, Any] = {
             "ok": True,
-            "provider": hub.provider_name,
-            "providerConnected": hub.provider_connected,
-            "telegramBotConfigured": notifier.is_configured,
             "telegramBotUsername": settings.telegram_bot_username.strip(),
             "passwordAuthEnabled": bool(settings.static_users_map),
             "devAuthBypass": settings.allow_dev_auth,
         }
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        user_id = verify_session_token(token, settings.session_secret)
+        if user_id and request.app.state.db.get_user(user_id):
+            hub: SpreadHub = request.app.state.hub
+            notifier: TelegramNotifier = request.app.state.notifier
+            payload["provider"] = hub.provider_name
+            payload["providerConnected"] = hub.provider_connected
+            payload["telegramBotConfigured"] = notifier.is_configured
+        return payload
 
     @app.post("/api/auth/login")
     async def auth_password(payload: PasswordLoginRequest, request: Request, response: Response) -> dict[str, Any]:
@@ -200,7 +217,7 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный логин или пароль")
         db: Database = request.app.state.db
         user = db.upsert_static_user(payload.username.strip(), entry[1])
-        _set_session_cookie(response, user.id)
+        _set_session_cookie(request, response, user.id)
         return {"user": _serialize_user(user)}
 
     @app.post("/api/auth/telegram")
@@ -218,7 +235,7 @@ def create_app(
         first_name = str(data.get("first_name") or username)
         db: Database = request.app.state.db
         user = db.upsert_telegram_user(tg_id, username, first_name)
-        _set_session_cookie(response, user.id)
+        _set_session_cookie(request, response, user.id)
         return {"user": _serialize_user(user)}
 
     @app.post("/api/auth/dev")
@@ -230,12 +247,17 @@ def create_app(
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Telegram user is not in allowlist")
         db: Database = request.app.state.db
         user = db.upsert_dev_user(payload.username, payload.telegram_id)
-        _set_session_cookie(response, user.id)
+        _set_session_cookie(request, response, user.id)
         return {"user": _serialize_user(user)}
 
     @app.post("/api/auth/logout")
-    async def auth_logout(response: Response) -> dict[str, bool]:
-        response.delete_cookie(SESSION_COOKIE_NAME)
+    async def auth_logout(request: Request, response: Response) -> dict[str, bool]:
+        response.delete_cookie(
+            SESSION_COOKIE_NAME,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+        )
         return {"ok": True}
 
     @app.get("/api/auth/me")
@@ -493,8 +515,11 @@ def create_app(
 
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str) -> FileResponse:
-            target = dist_dir / full_path
-            if full_path and target.exists() and target.is_file():
+            if full_path in {"docs", "redoc", "openapi.json"} or full_path.startswith("api/"):
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+            dist_root = dist_dir.resolve()
+            target = (dist_dir / full_path).resolve()
+            if full_path and target.is_relative_to(dist_root) and target.exists() and target.is_file():
                 return FileResponse(str(target))
             return FileResponse(str(dist_dir / "index.html"))
 

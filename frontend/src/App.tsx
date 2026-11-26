@@ -133,7 +133,8 @@ export function App() {
   }, []);
 
   const loadWorkspace = useCallback(async () => {
-    const ws = await api.getWorkspace();
+    const [ws, freshHealth] = await Promise.all([api.getWorkspace(), api.getHealth()]);
+    setHealth(freshHealth);
     setUser(ws.user);
     setLayout(ws.user.layout);
     setPanes(ws.panes);
@@ -272,6 +273,7 @@ export function App() {
     setAlerts([]);
     setDrawings([]);
     setSnapshots({});
+    api.getHealth().then(setHealth).catch(() => {});
   };
 
   const handleLayoutChange = async (nextLayout: LayoutType) => {

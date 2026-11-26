@@ -47,7 +47,15 @@ def test_api_workspace_snapshot_and_alerts(tmp_path: Path):
     with TestClient(app) as client:
         r_health = client.get("/api/health")
         assert r_health.status_code == 200
-        assert r_health.json()["provider"] == "mock"
+        h_anon = r_health.json()
+        assert h_anon["ok"] is True
+        assert "provider" not in h_anon
+        assert "providerConnected" not in h_anon
+        assert "telegramBotConfigured" not in h_anon
+
+        # Dev mode keeps API docs enabled
+        assert client.get("/docs").status_code == 200
+        assert client.get("/openapi.json").status_code == 200
 
         # Unauthenticated workspace fails
         assert client.get("/api/workspace").status_code == 401
@@ -56,6 +64,14 @@ def test_api_workspace_snapshot_and_alerts(tmp_path: Path):
         r_login = client.post("/api/auth/dev", json={"username": "alex", "telegram_id": 555777})
         assert r_login.status_code == 200
         assert r_login.json()["user"]["telegramId"] == 555777
+
+        # Authenticated health includes provider and Telegram bot status
+        r_auth_health = client.get("/api/health")
+        assert r_auth_health.status_code == 200
+        h_auth = r_auth_health.json()
+        assert h_auth["provider"] == "mock"
+        assert "providerConnected" in h_auth
+        assert "telegramBotConfigured" in h_auth
 
         # Workspace starts empty for a new user
         r_ws = client.get("/api/workspace")
@@ -182,18 +198,39 @@ def test_static_password_login(tmp_path: Path):
     app = create_app(settings_override=settings, provider_override=provider)
 
     with TestClient(app) as client:
+        # Production mode (dev_auth_bypass=False + static_users) disables Swagger/OpenAPI
+        assert client.get("/docs").status_code == 404
+        assert client.get("/redoc").status_code == 404
+        assert client.get("/openapi.json").status_code == 404
+
         h = client.get("/api/health").json()
         assert h["passwordAuthEnabled"] is True
         assert h["devAuthBypass"] is False
+        assert "provider" not in h
 
         # Wrong password -> 401
         assert client.post("/api/auth/login", json={"username": "alex", "password": "wrong"}).status_code == 401
 
-        # Valid password -> sets session and links Telegram ID
+        # Valid password over HTTPS proxy -> sets Secure & HttpOnly cookie
+        r_https = client.post(
+            "/api/auth/login",
+            json={"username": "alex", "password": "secret123"},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert r_https.status_code == 200
+        https_cookie = r_https.headers.get("set-cookie", "").lower()
+        assert "secure" in https_cookie
+        assert "httponly" in https_cookie
+
+        # Valid password over plain HTTP -> sets cookie without Secure flag
         r_ok = client.post("/api/auth/login", json={"username": "alex", "password": "secret123"})
         assert r_ok.status_code == 200
         assert r_ok.json()["user"]["telegramId"] == 99887766
+        http_cookie = r_ok.headers.get("set-cookie", "").lower()
+        assert "secure" not in http_cookie
+        assert "httponly" in http_cookie
         assert client.get("/api/workspace").status_code == 200
+        assert client.get("/api/health").json()["provider"] == "mock"
 
         # Update Telegram ID and test notification endpoint (dry-run without bot token)
         r_tg = client.put("/api/auth/telegram-id", json={"telegram_id": 11223344})

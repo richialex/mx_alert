@@ -6,9 +6,9 @@ export type DrawingTool = 'cursor' | DrawingKind;
 
 export interface HealthInfo {
   ok: boolean;
-  provider: string;
+  provider?: string;
   providerConnected?: boolean;
-  telegramBotConfigured: boolean;
+  telegramBotConfigured?: boolean;
   telegramBotUsername: string;
   passwordAuthEnabled?: boolean;
   devAuthBypass: boolean;

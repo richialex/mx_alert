@@ -61,7 +61,9 @@ export const TopBar: React.FC<Props> = ({
       ? 'Alor Live'
       : health.provider === 'moex_iss'
       ? 'MOEX ISS / Demo'
-      : 'Demo';
+      : health.provider === 'mock'
+      ? 'Demo'
+      : '...';
 
   const handleSaveTg = async (e: React.FormEvent) => {
     e.preventDefault();
