@@ -19,6 +19,7 @@ from .auth import (
     verify_session_token,
     verify_telegram_login,
 )
+from .candle_cache import CandleCache
 from .config import ROOT_DIR, Settings, get_settings
 from .db import AlertRecord, Database, DrawingRecord, PaneRecord, UserRecord, default_pane_config
 from .hub import SpreadHub
@@ -150,11 +151,13 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         db = Database(settings.resolved_db_path)
+        candle_cache = CandleCache(settings.resolved_db_path.parent / "candles_cache.db")
         provider = provider_override or build_provider(settings)
         notifier = TelegramNotifier(settings.telegram_bot_token)
-        hub = SpreadHub(db=db, provider=provider, notifier=notifier)
+        hub = SpreadHub(db=db, provider=provider, notifier=notifier, candle_cache=candle_cache)
         app.state.settings = settings
         app.state.db = db
+        app.state.candle_cache = candle_cache
         app.state.hub = hub
         app.state.notifier = notifier
         await hub.startup()
@@ -162,6 +165,7 @@ def create_app(
             yield
         finally:
             await hub.shutdown()
+            candle_cache.close()
             db.close()
 
     app = FastAPI(

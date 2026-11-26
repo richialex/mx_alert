@@ -10,7 +10,7 @@ export type DrawingKind =
   | 'text'
   | 'marker_up'
   | 'marker_down';
-export type DrawingTool = 'cursor' | DrawingKind;
+export type DrawingTool = 'cursor' | 'alert' | DrawingKind;
 
 export interface HealthInfo {
   ok: boolean;

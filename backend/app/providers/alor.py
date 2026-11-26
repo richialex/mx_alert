@@ -109,26 +109,22 @@ class AlorProvider(MarketDataProvider):
                 await asyncio.sleep(wait)
             self._last_rest_at = time.monotonic()
 
-    async def get_history(self, symbol: str, tf_sec: int, bars_count: int = 1200) -> list[Bar]:
-        code, board = _parse_symbol(symbol, self._default_board)
-        to_ts = int(time.time()) + 60
-        if tf_sec >= 86400:
-            lookback = max(bars_count * 86400 * 2, 420 * 86400)
-        elif tf_sec >= 14400:
-            lookback = max(bars_count * tf_sec * 4, 180 * 86400)
-        elif tf_sec >= 3600:
-            lookback = max(bars_count * tf_sec * 4, 60 * 86400)
-        else:
-            lookback = max(bars_count * tf_sec * 4, 14 * 86400)
-
-        from_ts = to_ts - lookback
+    async def _fetch_history_chunk(
+        self,
+        symbol: str,
+        code: str,
+        board: str,
+        tf_sec: int,
+        chunk_from: int,
+        chunk_to: int,
+    ) -> tuple[list[Bar], int | None]:
         params = {
             "symbol": code,
             "exchange": self._exchange,
             "instrumentGroup": board,
             "tf": _format_alor_tf(tf_sec),
-            "from": from_ts,
-            "to": to_ts,
+            "from": chunk_from,
+            "to": chunk_to,
             "format": "Simple",
         }
 
@@ -161,19 +157,75 @@ class AlorProvider(MarketDataProvider):
                     await asyncio.sleep(0.5 * (2**attempt))
 
         raw_bars = payload.get("history", []) if isinstance(payload, dict) else []
-        bars_by_time: dict[int, Bar] = {}
+        prev_val = payload.get("prev") if isinstance(payload, dict) else None
+        prev_ts = int(prev_val) if prev_val else None
+
+        bars: list[Bar] = []
         for item in raw_bars:
             ts = int(item.get("time", 0))
             if ts <= 0:
                 continue
-            bars_by_time[ts] = Bar(
-                time=ts,
-                open=float(item["open"]),
-                high=float(item["high"]),
-                low=float(item["low"]),
-                close=float(item["close"]),
-                volume=float(item.get("volume", 0.0)),
+            bars.append(
+                Bar(
+                    time=ts,
+                    open=float(item["open"]),
+                    high=float(item["high"]),
+                    low=float(item["low"]),
+                    close=float(item["close"]),
+                    volume=float(item.get("volume", 0.0)),
+                )
             )
+        return bars, prev_ts
+
+    async def get_history(
+        self,
+        symbol: str,
+        tf_sec: int,
+        bars_count: int = 1200,
+        from_ts: int | None = None,
+    ) -> list[Bar]:
+        code, board = _parse_symbol(symbol, self._default_board)
+        to_ts = int(time.time()) + 60
+
+        if tf_sec >= 86400:
+            lookback = max(bars_count * 86400 * 2, 730 * 86400)
+        elif tf_sec >= 14400:
+            lookback = max(bars_count * tf_sec * 4, 240 * 86400)
+        elif tf_sec >= 3600:
+            lookback = max(bars_count * tf_sec * 4, 90 * 86400)
+        elif tf_sec >= 300:
+            lookback = max(bars_count * tf_sec * 4, 30 * 86400)
+        else:
+            lookback = max(bars_count * tf_sec * 4, 16 * 86400)
+
+        bars_by_time: dict[int, Bar] = {}
+
+        if from_ts is not None:
+            chunk_bars, prev_ts = await self._fetch_history_chunk(
+                symbol, code, board, tf_sec, from_ts, to_ts
+            )
+            for b in chunk_bars:
+                bars_by_time[b.time] = b
+            if prev_ts and prev_ts > from_ts and prev_ts < to_ts:
+                extra_bars, _ = await self._fetch_history_chunk(
+                    symbol, code, board, tf_sec, from_ts, prev_ts + 1
+                )
+                for b in extra_bars:
+                    bars_by_time[b.time] = b
+        else:
+            current_to = to_ts
+            current_from = to_ts - lookback
+            for _ in range(4):
+                chunk_bars, prev_ts = await self._fetch_history_chunk(
+                    symbol, code, board, tf_sec, current_from, current_to
+                )
+                for b in chunk_bars:
+                    bars_by_time[b.time] = b
+                if len(bars_by_time) >= bars_count or not prev_ts or prev_ts >= current_from:
+                    break
+                current_to = prev_ts + 1
+                current_from = current_to - lookback
+
         ordered = [bars_by_time[t] for t in sorted(bars_by_time)]
         if len(ordered) > bars_count:
             ordered = ordered[-bars_count:]

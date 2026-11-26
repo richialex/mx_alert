@@ -26,7 +26,13 @@ class MarketDataProvider(ABC):
         return True
 
     @abstractmethod
-    async def get_history(self, symbol: str, tf_sec: int, bars_count: int = 1200) -> list[Bar]:
+    async def get_history(
+        self,
+        symbol: str,
+        tf_sec: int,
+        bars_count: int = 1200,
+        from_ts: int | None = None,
+    ) -> list[Bar]:
         """Return historical bars sorted ascending by `time` (UNIX seconds)."""
 
     @abstractmethod

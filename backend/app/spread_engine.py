@@ -256,7 +256,7 @@ def _tf_label(tf_sec: int) -> str:
 def compute_single_snapshot(
     bars: list[Bar],
     cfg: SpreadConfig,
-    max_output_bars: int = 800,
+    max_output_bars: int = 2000,
 ) -> dict[str, Any]:
     """Snapshot for a single ticker OHLC chart (no spread math or MTF overlays)."""
     ordered = sorted(bars, key=lambda b: b.time)
@@ -292,7 +292,7 @@ def compute_spread_snapshot(
     bars1: list[Bar],
     bars2: list[Bar],
     cfg: SpreadConfig,
-    max_output_bars: int = 800,
+    max_output_bars: int = 2000,
 ) -> dict[str, Any]:
     """Exact 1-to-1 Python port of spread_mtf.md."""
     aligned = align_pair_bars(bars1, bars2)

@@ -684,6 +684,22 @@ body,
   border: 1px solid var(--border);
 }
 
+.btn-danger {
+  background: var(--red);
+  color: #ffffff;
+}
+
+.btn-danger:hover {
+  background: #dc2626;
+}
+
+.confirm-text {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-main);
+  line-height: 1.45;
+}
+
 .btn-full {
   width: 100%;
 }
@@ -1315,5 +1331,134 @@ body,
 .btn-sm {
   padding: 6px 10px;
   font-size: 12px;
+}
+
+/* Mobile tabs & overview mode */
+.mobile-pane-tabs {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.mobile-pane-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.mobile-pane-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.mobile-pane-tab.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.mobile-pane-tab-all {
+  margin-left: auto;
+}
+
+.grid-mobile-all {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  gap: 8px;
+  padding: 6px;
+}
+
+.grid-mobile-all .chart-pane,
+.grid-mobile-all .empty-slot-pane {
+  min-height: 310px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 768px) {
+  .topbar {
+    height: 42px;
+    padding: 0 8px;
+    gap: 6px;
+  }
+
+  .topbar-left,
+  .topbar-center,
+  .topbar-right {
+    gap: 5px;
+  }
+
+  .topbar-left .pill-blue {
+    display: none;
+  }
+
+  .topbar-center {
+    display: none;
+  }
+
+  .pane-header {
+    height: auto;
+    min-height: 32px;
+    padding: 4px 8px;
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .pane-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .tf-group {
+    overflow-x: auto;
+    max-width: calc(100% - 110px);
+    scrollbar-width: none;
+  }
+
+  .tf-group::-webkit-scrollbar {
+    display: none;
+  }
+
+  .draw-toolbar {
+    width: 42px;
+    padding: 5px 3px;
+  }
+
+  .draw-tool-btn {
+    touch-action: manipulation;
+  }
+
+  .mtf-info-table {
+    right: 52px;
+    bottom: 22px;
+    font-size: 9px;
+  }
+
+  .mtf-info-table th,
+  .mtf-info-table td {
+    padding: 2px 4px;
+  }
+}
+
+@media (max-width: 520px) {
+  .topbar-title span,
+  .user-badge {
+    display: none;
+  }
 }
 

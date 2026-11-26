@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CandlestickChart, GitCompareArrows, Plus } from 'lucide-react';
+import { CandlestickChart, GitCompareArrows, LayoutGrid, Plus } from 'lucide-react';
 import { api, createWebSocketUrl } from './api';
 import { AddPaneModal } from './components/AddPaneModal';
 import { LoginScreen } from './components/LoginScreen';
@@ -39,7 +39,7 @@ interface PaneTickPayload {
   lastPrice: number | null;
 }
 
-function upsertTimePoint<T extends { time: number }>(arr: T[], pt: T | undefined | null, maxLen = 800): T[] {
+function upsertTimePoint<T extends { time: number }>(arr: T[], pt: T | undefined | null, maxLen = 2000): T[] {
   if (!pt) return arr;
   if (arr.length === 0) return [pt];
   const last = arr[arr.length - 1];
@@ -115,10 +115,32 @@ export function App() {
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [editingPane, setEditingPane] = useState<PaneInfo | null>(null);
   const [addModalTarget, setAddModalTarget] = useState<{ mode: PaneMode; slotIndex: number } | null>(null);
+  const [maximizedPaneId, setMaximizedPaneId] = useState<string | null>(null);
+  const [isMobile, setIsMobile] = useState<boolean>(() => window.matchMedia('(max-width: 768px)').matches);
+  const [mobileView, setMobileView] = useState<'single' | 'all'>('single');
+  const [mobileActiveSlot, setMobileActiveSlot] = useState<number>(0);
   const [wsConnected, setWsConnected] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
   const inFlightPanesRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 768px)');
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    if (!maximizedPaneId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !addModalTarget && !editingPane) {
+        setMaximizedPaneId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [maximizedPaneId, addModalTarget, editingPane]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -278,6 +300,7 @@ export function App() {
   };
 
   const handleLayoutChange = async (nextLayout: LayoutType) => {
+    setMaximizedPaneId(null);
     setLayout(nextLayout);
     await api.updateLayout(nextLayout);
   };
@@ -294,10 +317,15 @@ export function App() {
     const res = await api.createPane(payload);
     setPanes((prev) => [...prev, res.pane]);
     setSnapshots((prev) => ({ ...prev, [res.pane.id]: res.snapshot }));
+    if (isMobile) {
+      setMobileActiveSlot(res.pane.slotIndex);
+      setMobileView('single');
+    }
   };
 
   const handleDeletePane = async (paneId: string) => {
     await api.deletePane(paneId);
+    setMaximizedPaneId((prev) => (prev === paneId ? null : prev));
     setPanes((prev) => prev.filter((p) => p.id !== paneId));
     setAlerts((prev) => prev.filter((a) => a.paneId !== paneId));
     setDrawings((prev) => prev.filter((d) => d.paneId !== paneId));
@@ -379,6 +407,28 @@ export function App() {
     }));
   }, [panes, layout]);
 
+  const maximizedPane = useMemo(
+    () => (maximizedPaneId ? panes.find((p) => p.id === maximizedPaneId) ?? null : null),
+    [maximizedPaneId, panes],
+  );
+
+  const safeMobileSlot = Math.min(mobileActiveSlot, Math.max(0, slots.length - 1));
+  const useMobileTabs = isMobile && slots.length > 1 && !maximizedPane;
+
+  const visibleSlots = maximizedPane
+    ? [{ slotIndex: maximizedPane.slotIndex, pane: maximizedPane }]
+    : useMobileTabs && mobileView === 'single'
+    ? [slots[safeMobileSlot]]
+    : slots;
+
+  const gridClass = maximizedPane
+    ? 'grid-1x1'
+    : useMobileTabs
+    ? mobileView === 'single'
+      ? 'grid-1x1'
+      : 'grid-mobile-all'
+    : `grid-${layout}`;
+
   if (!authChecked || !health) {
     return <div className="boot-screen">Запуск Spread MTF Terminal...</div>;
   }
@@ -402,8 +452,41 @@ export function App() {
         onLogout={handleLogout}
       />
 
-      <main className={`charts-grid grid-${layout}`}>
-        {slots.map(({ slotIndex, pane }) =>
+      {useMobileTabs && (
+        <div className="mobile-pane-tabs">
+          {slots.map(({ slotIndex, pane }) => {
+            const label = pane
+              ? pane.config.mode === 'single'
+                ? pane.config.instrument1
+                : `${pane.config.instrument1}/${pane.config.instrument2}`
+              : `Окно #${slotIndex + 1}`;
+            const active = mobileView === 'single' && safeMobileSlot === slotIndex;
+            return (
+              <button
+                key={`tab-${slotIndex}`}
+                type="button"
+                className={`mobile-pane-tab ${active ? 'active' : ''}`}
+                onClick={() => {
+                  setMobileActiveSlot(slotIndex);
+                  setMobileView('single');
+                }}
+              >
+                {label}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            className={`mobile-pane-tab mobile-pane-tab-all ${mobileView === 'all' ? 'active' : ''}`}
+            onClick={() => setMobileView('all')}
+          >
+            <LayoutGrid size={13} /> Все
+          </button>
+        </div>
+      )}
+
+      <main className={`charts-grid ${gridClass}`}>
+        {visibleSlots.map(({ slotIndex, pane }) =>
           pane ? (
             <SpreadChartPane
               key={pane.id}
@@ -412,6 +495,9 @@ export function App() {
               alerts={alerts.filter((a) => a.paneId === pane.id)}
               drawings={drawings.filter((d) => d.paneId === pane.id)}
               theme={theme}
+              isMaximized={maximizedPaneId === pane.id}
+              canMaximize={slots.length > 1 || maximizedPaneId === pane.id}
+              onToggleMaximize={(id) => setMaximizedPaneId((prev) => (prev === id ? null : id))}
               onOpenSettings={setEditingPane}
               onDeletePane={handleDeletePane}
               onChangeTf={handleChangeTf}

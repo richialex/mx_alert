@@ -175,25 +175,34 @@ class MoexIssProvider(MarketDataProvider):
             start += len(rows)
         return [all_bars[t] for t in sorted(all_bars)]
 
-    async def get_history(self, symbol: str, tf_sec: int, bars_count: int = 1200) -> list[Bar]:
+    async def get_history(
+        self,
+        symbol: str,
+        tf_sec: int,
+        bars_count: int = 1200,
+        from_ts: int | None = None,
+    ) -> list[Bar]:
         key = (symbol.upper(), tf_sec)
         if not self._force_mock:
             try:
+                delta_days = max(1, int((time.time() - from_ts) // 86400) + 2) if from_ts is not None else None
                 if tf_sec >= 86400:
                     iss_interval = 24
-                    days_back = 420
+                    days_back = delta_days if delta_days is not None else 730
                     needed_raw = bars_count
                 elif tf_sec >= 3600:
                     iss_interval = 60
-                    days_back = 120 if tf_sec >= 14400 else 45
-                    needed_raw = min(bars_count * max(1, tf_sec // 3600), 4000)
+                    days_back = delta_days if delta_days is not None else (180 if tf_sec >= 14400 else 60)
+                    needed_raw = min(bars_count * max(1, tf_sec // 3600), 6000)
                 else:
                     iss_interval = 1
-                    days_back = 20
-                    needed_raw = min(bars_count * max(1, tf_sec // 60), 6000)
+                    days_back = delta_days if delta_days is not None else 25
+                    needed_raw = min(bars_count * max(1, tf_sec // 60), 6500)
                 raw = await self._fetch_iss_candles(symbol, iss_interval, needed_raw, days_back=days_back)
                 if raw:
                     bars = _aggregate_bars(raw, tf_sec)
+                    if from_ts is not None:
+                        bars = [b for b in bars if b.time >= from_ts]
                     if len(bars) > bars_count:
                         bars = bars[-bars_count:]
                     if bars:
@@ -210,6 +219,8 @@ class MoexIssProvider(MarketDataProvider):
                 logger.info("MOEX ISS fetch fallback to synthetic for %s (%s): %s", symbol, tf_sec, exc)
 
         bars = generate_synthetic_history(symbol, tf_sec, bars_count=bars_count)
+        if from_ts is not None:
+            bars = [b for b in bars if b.time >= from_ts]
         if bars:
             self._latest[key] = Bar(
                 time=bars[-1].time,

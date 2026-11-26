@@ -120,5 +120,5 @@ def test_o1_rolling_stats_accuracy_and_speed():
     t0 = time.perf_counter()
     snap = compute_spread_snapshot(b1, b2, cfg)
     elapsed = time.perf_counter() - t0
-    assert len(snap["candles"]) == 800
+    assert len(snap["candles"]) == 2000
     assert elapsed < 0.25

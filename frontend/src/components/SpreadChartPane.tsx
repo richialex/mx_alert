@@ -15,7 +15,10 @@ import {
   ArrowRight,
   ArrowUp,
   Bell,
+  BellPlus,
   Magnet,
+  Maximize2,
+  Minimize2,
   Minus,
   MousePointer2,
   Settings,
@@ -51,6 +54,9 @@ interface Props {
   alerts: AlertInfo[];
   drawings: DrawingInfo[];
   theme: ThemeMode;
+  isMaximized?: boolean;
+  canMaximize?: boolean;
+  onToggleMaximize?: (paneId: string) => void;
   onOpenSettings: (pane: PaneInfo) => void;
   onDeletePane: (paneId: string) => void;
   onChangeTf: (paneId: string, baseTfSec: number) => void;
@@ -138,6 +144,7 @@ const PriceRangeIcon = () => (
 
 const DRAWING_TOOLS: Array<{ id: DrawingTool; label: string; icon: React.ReactNode }> = [
   { id: 'cursor', label: 'Курсор', icon: <MousePointer2 size={19} /> },
+  { id: 'alert', label: 'Поставить алерт (клик/тап)', icon: <BellPlus size={19} /> },
   { id: 'hline', label: 'Горизонтальный уровень', icon: <Minus size={19} /> },
   { id: 'ray', label: 'Горизонтальный луч', icon: <ArrowRight size={19} /> },
   { id: 'trendline', label: 'Линия тренда', icon: <TrendingUp size={19} /> },
@@ -199,6 +206,9 @@ export const SpreadChartPane: React.FC<Props> = ({
   alerts,
   drawings,
   theme,
+  isMaximized = false,
+  canMaximize = false,
+  onToggleMaximize,
   onOpenSettings,
   onDeletePane,
   onChangeTf,
@@ -234,6 +244,7 @@ export const SpreadChartPane: React.FC<Props> = ({
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [stylingDrawing, setStylingDrawing] = useState<DrawingInfo | null>(null);
   const [stylingAlert, setStylingAlert] = useState<AlertInfo | null>(null);
+  const [confirmClearDrawings, setConfirmClearDrawings] = useState(false);
 
   const activeToolRef = useRef<DrawingTool>(activeTool);
   const magnetRef = useRef<boolean>(magnetEnabled);
@@ -279,6 +290,7 @@ export const SpreadChartPane: React.FC<Props> = ({
         drawingsPrimitiveRef.current?.setPreview(null);
         setPendingText(null);
         setContextMenu(null);
+        setConfirmClearDrawings(false);
         setActiveTool('cursor');
       }
     };
@@ -446,6 +458,14 @@ export const SpreadChartPane: React.FC<Props> = ({
       if (e.button !== 0) return;
       const tool = activeToolRef.current;
       if (tool === 'cursor') return;
+
+      if (tool === 'alert') {
+        const coords = getChartCoords(e.clientX, e.clientY, false);
+        if (!coords) return;
+        cbRef.current.onCreateAlert(pane.id, coords.price, getAlertPreset());
+        setActiveTool('cursor');
+        return;
+      }
 
       const coords = getChartCoords(e.clientX, e.clientY, true);
       if (!coords) return;
@@ -821,14 +841,422 @@ export const SpreadChartPane: React.FC<Props> = ({
       }
     };
 
+    const findAlertHit = (y: number, thresholdPx: number): AlertInfo | null => {
+      let hitAlert: AlertInfo | null = null;
+      let bestDist = thresholdPx;
+      for (const a of alertsRef.current) {
+        const lineY = candleSeries.priceToCoordinate(a.price);
+        if (lineY === null) continue;
+        const d = Math.abs(lineY - y);
+        if (d <= bestDist) {
+          bestDist = d;
+          hitAlert = a;
+        }
+      }
+      return hitAlert;
+    };
+
+    const openContextMenuAt = (clientX: number, clientY: number, hitThreshold: number): boolean => {
+      const rect = el.getBoundingClientRect();
+      const clickX = clientX - rect.left;
+      const clickY = clientY - rect.top;
+
+      const closestAlert = findAlertHit(clickY, hitThreshold);
+      if (closestAlert) {
+        setContextMenu({
+          x: Math.max(6, Math.min(rect.width - 190, clickX)),
+          y: Math.max(6, Math.min(rect.height - 105, clickY)),
+          target: 'alert',
+          alert: closestAlert,
+          editingPrice: null,
+        });
+        return true;
+      }
+
+      const hitDrawingId = drawingsPrimitiveRef.current?.hitTestDrawing(clickX, clickY, hitThreshold);
+      if (hitDrawingId) {
+        const found = drawingsRef.current.find((d) => d.id === hitDrawingId);
+        if (found) {
+          setContextMenu({
+            x: Math.max(6, Math.min(rect.width - 190, clickX)),
+            y: Math.max(6, Math.min(rect.height - 105, clickY)),
+            target: 'drawing',
+            drawing: found,
+          });
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // Touch interaction support for mobile phones & tablets
+    let touchLongPressTimer: number | null = null;
+    let lastEmptyTap: { time: number; x: number; y: number } | null = null;
+    let activeTouchSession:
+      | { kind: 'empty'; startX: number; startY: number; moved: boolean }
+      | { kind: 'alert_drag'; alertId: string; startX: number; startY: number; lastPrice: number; moved: boolean }
+      | {
+          kind: 'drawing_drag';
+          hitId: string;
+          hitKind: DrawingKind;
+          handle: 'p1' | 'p2' | 'body';
+          startX: number;
+          startY: number;
+          startCoords: { x: number; y: number; price: number; time: number | null };
+          orig: DrawingData;
+          nextData: DrawingData;
+          moved: boolean;
+        }
+      | {
+          kind: 'two_point_draw';
+          tool: 'trendline' | 'rect' | 'price_range';
+          anchor: { t1: number; p1: number };
+          startX: number;
+          startY: number;
+          dragged: boolean;
+        }
+      | null = null;
+
+    const clearLongPress = () => {
+      if (touchLongPressTimer !== null) {
+        window.clearTimeout(touchLongPressTimer);
+        touchLongPressTimer = null;
+      }
+    };
+
+    const restoreTouchScroll = () => {
+      chart.applyOptions({
+        handleScroll: { horzTouchDrag: true, vertTouchDrag: true },
+      });
+    };
+
+    const handleTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        clearLongPress();
+        activeTouchSession = null;
+        restoreTouchScroll();
+        return;
+      }
+      const touch = e.touches[0];
+      const tool = activeToolRef.current;
+
+      if (tool !== 'cursor') {
+        e.preventDefault();
+        e.stopPropagation();
+
+        if (tool === 'alert') {
+          const coords = getChartCoords(touch.clientX, touch.clientY, false);
+          if (coords) {
+            cbRef.current.onCreateAlert(pane.id, coords.price, getAlertPreset());
+            setActiveTool('cursor');
+          }
+          return;
+        }
+
+        const coords = getChartCoords(touch.clientX, touch.clientY, true);
+        if (!coords) return;
+        const preset = getDrawingPreset(tool);
+
+        if (tool === 'hline') {
+          cbRef.current.onCreateDrawing(pane.id, 'hline', {
+            ...preset,
+            t1: coords.time ?? Math.floor(Date.now() / 1000),
+            p1: coords.price,
+          });
+          setActiveTool('cursor');
+          return;
+        }
+
+        if (coords.time === null) return;
+
+        if (tool === 'ray' || tool === 'marker_up' || tool === 'marker_down') {
+          cbRef.current.onCreateDrawing(pane.id, tool, {
+            ...preset,
+            t1: coords.time,
+            p1: coords.price,
+          });
+          setActiveTool('cursor');
+          return;
+        }
+
+        if (tool === 'text') {
+          setPendingText({
+            x: coords.x,
+            y: coords.y,
+            t1: coords.time,
+            p1: coords.price,
+            value: '',
+          });
+          return;
+        }
+
+        // Two-point tools: tap-tap OR press-drag-release
+        if (!pendingAnchorRef.current) {
+          const anchor = { t1: coords.time, p1: coords.price };
+          pendingAnchorRef.current = anchor;
+          drawingsPrimitiveRef.current?.setPreview({
+            kind: tool,
+            data: { ...preset, t1: anchor.t1, p1: anchor.p1, t2: anchor.t1, p2: anchor.p1 },
+          });
+          activeTouchSession = {
+            kind: 'two_point_draw',
+            tool,
+            anchor,
+            startX: touch.clientX,
+            startY: touch.clientY,
+            dragged: false,
+          };
+        } else {
+          const anchor = pendingAnchorRef.current;
+          pendingAnchorRef.current = null;
+          drawingsPrimitiveRef.current?.setPreview(null);
+          cbRef.current.onCreateDrawing(pane.id, tool, {
+            ...preset,
+            t1: anchor.t1,
+            p1: anchor.p1,
+            t2: coords.time,
+            p2: coords.price,
+          });
+          setActiveTool('cursor');
+          activeTouchSession = null;
+        }
+        return;
+      }
+
+      // Cursor mode: check alert or drawing hit first (16px forgiving touch target)
+      const rect = el.getBoundingClientRect();
+      const startX = touch.clientX - rect.left;
+      const startY = touch.clientY - rect.top;
+
+      const hitAlert = findAlertHit(startY, 16);
+      if (hitAlert) {
+        e.preventDefault();
+        chart.applyOptions({ handleScroll: { horzTouchDrag: false, vertTouchDrag: false } });
+        const alertId = hitAlert.id;
+        activeTouchSession = {
+          kind: 'alert_drag',
+          alertId,
+          startX: touch.clientX,
+          startY: touch.clientY,
+          lastPrice: hitAlert.price,
+          moved: false,
+        };
+        clearLongPress();
+        touchLongPressTimer = window.setTimeout(() => {
+          touchLongPressTimer = null;
+          activeTouchSession = null;
+          restoreTouchScroll();
+          openContextMenuAt(touch.clientX, touch.clientY, 20);
+        }, 480);
+        return;
+      }
+
+      const hit = drawingsPrimitiveRef.current?.hitTestDetailed(startX, startY, 16);
+      if (hit) {
+        const targetDrawing = drawingsRef.current.find((d) => d.id === hit.id);
+        const startCoords = getChartCoords(touch.clientX, touch.clientY, false);
+        if (targetDrawing && startCoords) {
+          e.preventDefault();
+          chart.applyOptions({ handleScroll: { horzTouchDrag: false, vertTouchDrag: false } });
+          const orig = { ...targetDrawing.data };
+          activeTouchSession = {
+            kind: 'drawing_drag',
+            hitId: hit.id,
+            hitKind: hit.kind,
+            handle: hit.handle,
+            startX: touch.clientX,
+            startY: touch.clientY,
+            startCoords,
+            orig,
+            nextData: { ...orig },
+            moved: false,
+          };
+          clearLongPress();
+          touchLongPressTimer = window.setTimeout(() => {
+            touchLongPressTimer = null;
+            drawingsPrimitiveRef.current?.setDragOverride(null, null);
+            activeTouchSession = null;
+            restoreTouchScroll();
+            openContextMenuAt(touch.clientX, touch.clientY, 20);
+          }, 480);
+          return;
+        }
+      }
+
+      // Empty area touch: allow native chart pan & zoom, track double-tap for alert placement
+      activeTouchSession = {
+        kind: 'empty',
+        startX: touch.clientX,
+        startY: touch.clientY,
+        moved: false,
+      };
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      if (!activeTouchSession || e.touches.length !== 1) return;
+      const touch = e.touches[0];
+
+      if (activeTouchSession.kind === 'empty') {
+        if (Math.hypot(touch.clientX - activeTouchSession.startX, touch.clientY - activeTouchSession.startY) > 12) {
+          activeTouchSession.moved = true;
+        }
+        return;
+      }
+
+      if (activeTouchSession.kind === 'two_point_draw') {
+        e.preventDefault();
+        if (Math.hypot(touch.clientX - activeTouchSession.startX, touch.clientY - activeTouchSession.startY) > 18) {
+          activeTouchSession.dragged = true;
+        }
+        const coords = getChartCoords(touch.clientX, touch.clientY, true);
+        if (coords && coords.time !== null) {
+          const preset = getDrawingPreset(activeTouchSession.tool);
+          drawingsPrimitiveRef.current?.setPreview({
+            kind: activeTouchSession.tool,
+            data: {
+              ...preset,
+              t1: activeTouchSession.anchor.t1,
+              p1: activeTouchSession.anchor.p1,
+              t2: coords.time,
+              p2: coords.price,
+            },
+          });
+        }
+        return;
+      }
+
+      const dist = Math.hypot(touch.clientX - activeTouchSession.startX, touch.clientY - activeTouchSession.startY);
+      if (dist > 8) {
+        clearLongPress();
+      }
+      if (!activeTouchSession.moved && dist <= 8) return;
+
+      e.preventDefault();
+      activeTouchSession.moved = true;
+
+      if (activeTouchSession.kind === 'alert_drag') {
+        const coords = getChartCoords(touch.clientX, touch.clientY, false);
+        if (!coords) return;
+        activeTouchSession.lastPrice = coords.price;
+        priceLinesRef.current.get(activeTouchSession.alertId)?.applyOptions({ price: coords.price });
+        return;
+      }
+
+      if (activeTouchSession.kind === 'drawing_drag') {
+        const coords = getChartCoords(touch.clientX, touch.clientY, magnetRef.current);
+        if (!coords) return;
+        const { hitKind, handle, orig, startCoords, hitId } = activeTouchSession;
+        let nextData: DrawingData;
+        if (hitKind === 'hline') {
+          nextData = { ...orig, p1: coords.price };
+        } else if (handle === 'p1') {
+          nextData = { ...orig, t1: coords.time ?? orig.t1, p1: coords.price };
+        } else if (handle === 'p2') {
+          nextData = { ...orig, t2: coords.time ?? orig.t2, p2: coords.price };
+        } else if (
+          magnetRef.current &&
+          (hitKind === 'ray' || hitKind === 'text' || hitKind === 'marker_up' || hitKind === 'marker_down')
+        ) {
+          nextData = { ...orig, t1: coords.time ?? orig.t1, p1: coords.price };
+        } else {
+          const dt = coords.time !== null && startCoords.time !== null ? coords.time - startCoords.time : 0;
+          const dp = coords.price - startCoords.price;
+          nextData = {
+            ...orig,
+            t1: orig.t1 + dt,
+            p1: Number((orig.p1 + dp).toFixed(4)),
+            ...(orig.t2 !== undefined ? { t2: orig.t2 + dt } : {}),
+            ...(orig.p2 !== undefined ? { p2: Number((orig.p2 + dp).toFixed(4)) } : {}),
+          };
+        }
+        activeTouchSession.nextData = nextData;
+        drawingsPrimitiveRef.current?.setDragOverride(hitId, nextData);
+      }
+    };
+
+    const handleTouchEnd = (e: TouchEvent) => {
+      clearLongPress();
+      restoreTouchScroll();
+      const session = activeTouchSession;
+      activeTouchSession = null;
+      if (!session) return;
+
+      if (session.kind === 'two_point_draw') {
+        if (session.dragged && e.changedTouches.length > 0) {
+          const touch = e.changedTouches[0];
+          const coords = getChartCoords(touch.clientX, touch.clientY, true);
+          if (coords && coords.time !== null) {
+            const preset = getDrawingPreset(session.tool);
+            pendingAnchorRef.current = null;
+            drawingsPrimitiveRef.current?.setPreview(null);
+            cbRef.current.onCreateDrawing(pane.id, session.tool, {
+              ...preset,
+              t1: session.anchor.t1,
+              p1: session.anchor.p1,
+              t2: coords.time,
+              p2: coords.price,
+            });
+            setActiveTool('cursor');
+          }
+        }
+        return;
+      }
+
+      if (session.kind === 'alert_drag') {
+        if (session.moved) {
+          cbRef.current.onUpdateAlert(session.alertId, { price: session.lastPrice });
+        }
+        return;
+      }
+
+      if (session.kind === 'drawing_drag') {
+        drawingsPrimitiveRef.current?.setDragOverride(null, null);
+        if (session.moved) {
+          cbRef.current.onUpdateDrawing(session.hitId, session.nextData);
+        }
+        return;
+      }
+
+      if (session.kind === 'empty' && !session.moved && e.changedTouches.length > 0) {
+        const touch = e.changedTouches[0];
+        const now = Date.now();
+        if (
+          lastEmptyTap &&
+          now - lastEmptyTap.time < 320 &&
+          Math.hypot(touch.clientX - lastEmptyTap.x, touch.clientY - lastEmptyTap.y) < 28
+        ) {
+          lastEmptyTap = null;
+          const coords = getChartCoords(touch.clientX, touch.clientY, false);
+          if (coords) {
+            cbRef.current.onCreateAlert(pane.id, coords.price, getAlertPreset());
+          }
+        } else {
+          lastEmptyTap = { time: now, x: touch.clientX, y: touch.clientY };
+        }
+      }
+    };
+
+    const handleTouchCancel = () => {
+      clearLongPress();
+      restoreTouchScroll();
+      drawingsPrimitiveRef.current?.setDragOverride(null, null);
+      activeTouchSession = null;
+    };
+
     el.addEventListener('dblclick', handleDblClick);
     el.addEventListener('click', handleClick);
     el.addEventListener('mousemove', handleMouseMoveHoverAndPreview);
     el.addEventListener('contextmenu', handleContextMenu);
     el.addEventListener('mousedown', handleMouseDownCapture, true);
     el.addEventListener('auxclick', handleAuxClick);
+    el.addEventListener('touchstart', handleTouchStart, { passive: false, capture: true });
+    el.addEventListener('touchmove', handleTouchMove, { passive: false, capture: true });
+    el.addEventListener('touchend', handleTouchEnd, true);
+    el.addEventListener('touchcancel', handleTouchCancel, true);
 
     return () => {
+      clearLongPress();
+      restoreTouchScroll();
       activeMoveCleanup?.();
       el.removeEventListener('dblclick', handleDblClick);
       el.removeEventListener('click', handleClick);
@@ -836,6 +1264,10 @@ export const SpreadChartPane: React.FC<Props> = ({
       el.removeEventListener('contextmenu', handleContextMenu);
       el.removeEventListener('mousedown', handleMouseDownCapture, true);
       el.removeEventListener('auxclick', handleAuxClick);
+      el.removeEventListener('touchstart', handleTouchStart, true);
+      el.removeEventListener('touchmove', handleTouchMove, true);
+      el.removeEventListener('touchend', handleTouchEnd, true);
+      el.removeEventListener('touchcancel', handleTouchCancel, true);
       resizeObserver.disconnect();
       priceLinesRef.current.clear();
       chart.remove();
@@ -1167,6 +1599,17 @@ export const SpreadChartPane: React.FC<Props> = ({
             )}
           </div>
 
+          {canMaximize && onToggleMaximize && (
+            <button
+              type="button"
+              className="pane-icon-btn"
+              onClick={() => onToggleMaximize(pane.id)}
+              title={isMaximized ? 'Вернуть прежний вид' : 'Развернуть на весь экран'}
+            >
+              {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            </button>
+          )}
+
           <button
             type="button"
             className="pane-icon-btn"
@@ -1217,7 +1660,7 @@ export const SpreadChartPane: React.FC<Props> = ({
             <button
               type="button"
               className="draw-tool-btn draw-tool-clear"
-              onClick={() => onClearDrawings(pane.id)}
+              onClick={() => setConfirmClearDrawings(true)}
               title={`Удалить все рисунки (${drawings.length})`}
             >
               <Trash2 size={19} />
@@ -1229,7 +1672,10 @@ export const SpreadChartPane: React.FC<Props> = ({
           <div
             ref={containerRef}
             className="pane-canvas"
-            style={{ cursor: activeTool !== 'cursor' ? 'crosshair' : hoverCursor }}
+            style={{
+              cursor: activeTool !== 'cursor' ? 'crosshair' : hoverCursor,
+              touchAction: activeTool !== 'cursor' ? 'none' : 'auto',
+            }}
           />
           {renderRuler()}
 
@@ -1423,6 +1869,47 @@ export const SpreadChartPane: React.FC<Props> = ({
           onClose={() => setStylingAlert(null)}
           onSave={(alertId, style) => onUpdateAlert(alertId, { style })}
         />
+      )}
+
+      {confirmClearDrawings && (
+        <div className="modal-backdrop" onClick={() => setConfirmClearDrawings(false)}>
+          <div className="modal-card modal-card-sm" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>Удалить все рисунки?</h3>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setConfirmClearDrawings(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p className="confirm-text">
+                Будут удалены все нарисованные элементы ({drawings.length}) на текущем графике.
+              </p>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setConfirmClearDrawings(false)}
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={() => {
+                    onClearDrawings(pane.id);
+                    setConfirmClearDrawings(false);
+                  }}
+                >
+                  Удалить все
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

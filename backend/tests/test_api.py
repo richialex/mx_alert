@@ -270,3 +270,80 @@ def test_static_password_login(tmp_path: Path):
         r_test_tg = client.post("/api/auth/test-telegram")
         assert r_test_tg.status_code == 200
         assert r_test_tg.json()["ok"] is False
+
+
+def test_candle_cache_and_hub_delta_fetch(tmp_path: Path):
+    import asyncio
+    from app.candle_cache import CandleCache
+    from app.db import Database, default_pane_config
+    from app.hub import SpreadHub
+    from app.providers.base import Bar, MarketDataProvider
+    from app.telegram_bot import TelegramNotifier
+
+    cache = CandleCache(tmp_path / "candles_cache.db")
+    base_ts = 1700000000
+    initial_bars = [
+        Bar(time=base_ts + i * 60, open=100.0 + i * 0.01, high=100.1 + i * 0.01, low=99.9 + i * 0.01, close=100.05 + i * 0.01, volume=10.0)
+        for i in range(150)
+    ]
+    cache.upsert_bars_batch({("SBER", 60): initial_bars}, max_per_stream=120, prune=True)
+    loaded = cache.get_bars("SBER", 60, 200)
+    assert len(loaded) == 120
+    assert loaded[0].time == base_ts + 30 * 60
+    assert loaded[-1].time == base_ts + 149 * 60
+
+    class SpyProvider(MarketDataProvider):
+        name = "spy"
+
+        def __init__(self, all_bars: list[Bar]) -> None:
+            self.all_bars = all_bars
+            self.calls: list[tuple[str, int, int, int | None]] = []
+
+        async def get_history(self, symbol: str, tf_sec: int, bars_count: int = 1200, from_ts: int | None = None) -> list[Bar]:
+            self.calls.append((symbol, tf_sec, bars_count, from_ts))
+            if from_ts is not None:
+                return [b for b in self.all_bars if b.time >= from_ts]
+            return self.all_bars[-bars_count:]
+
+        async def subscribe(self, symbol: str, tf_sec: int, callback) -> None:
+            return None
+
+        async def unsubscribe(self, symbol: str, tf_sec: int) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    async def scenario() -> None:
+        db = Database(tmp_path / "hub_test.db")
+        user = db.upsert_dev_user("cache_tester")
+        pane = db.create_pane(user.id, default_pane_config(instrument1="SBER", mode="single"))
+        all_bars = [
+            Bar(time=base_ts + i * 60, open=200.0, high=201.0, low=199.0, close=200.5, volume=50.0)
+            for i in range(2500)
+        ]
+
+        cache2 = CandleCache(tmp_path / "hub_cache.db")
+        spy1 = SpyProvider(all_bars[:2400])
+        hub1 = SpreadHub(db=db, provider=spy1, notifier=TelegramNotifier(""), candle_cache=cache2)
+        snap1 = await hub1.sync_pane_subscriptions(pane)
+        assert len(snap1["candles"]) == 2000
+        assert len(spy1.calls) == 1
+        assert spy1.calls[0][3] is None  # initial full fetch
+
+        # Second hub shares the same disk cache and should request only delta (from_ts is not None)
+        spy2 = SpyProvider(all_bars)
+        hub2 = SpreadHub(db=db, provider=spy2, notifier=TelegramNotifier(""), candle_cache=cache2)
+        snap2 = await hub2.sync_pane_subscriptions(pane)
+        assert len(snap2["candles"]) == 2000
+        assert snap2["candles"][-1]["time"] == all_bars[-1].time
+        assert len(spy2.calls) == 1
+        assert spy2.calls[0][3] is not None
+
+        await hub1.shutdown()
+        await hub2.shutdown()
+        cache2.close()
+        db.close()
+
+    asyncio.run(scenario())
+    cache.close()

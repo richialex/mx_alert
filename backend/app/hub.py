@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import WebSocket
 from starlette.websockets import WebSocketState
 
+from .candle_cache import CandleCache
 from .db import Database, PaneRecord
 from .providers.base import Bar, MarketDataProvider
 from .spread_engine import (
@@ -29,12 +30,15 @@ class SpreadHub:
         db: Database,
         provider: MarketDataProvider,
         notifier: TelegramNotifier,
+        candle_cache: CandleCache | None = None,
     ) -> None:
         self._db = db
         self._provider = provider
         self._notifier = notifier
+        self._candle_cache = candle_cache
 
         self._bars: dict[tuple[str, int], list[Bar]] = {}
+        self._dirty_bars: dict[tuple[str, int], dict[int, Bar]] = defaultdict(dict)
         self._stream_requested_bars: dict[tuple[str, int], int] = {}
         self._stream_panes: dict[tuple[str, int], set[str]] = defaultdict(set)
         self._pane_streams: dict[str, set[tuple[str, int]]] = defaultdict(set)
@@ -45,6 +49,7 @@ class SpreadHub:
         self._lock = asyncio.Lock()
         self._warmup_task: asyncio.Task[None] | None = None
         self._flush_task: asyncio.Task[None] | None = None
+        self._cache_flush_task: asyncio.Task[None] | None = None
         self._closed = False
 
     @property
@@ -59,6 +64,8 @@ class SpreadHub:
         self._closed = False
         self._flush_task = asyncio.create_task(self._flush_loop())
         self._warmup_task = asyncio.create_task(self._warmup_panes())
+        if self._candle_cache is not None:
+            self._cache_flush_task = asyncio.create_task(self._cache_flush_loop())
 
     async def _warmup_panes(self) -> None:
         for pane in self._db.get_all_panes():
@@ -73,13 +80,14 @@ class SpreadHub:
 
     async def shutdown(self) -> None:
         self._closed = True
-        for task in (self._warmup_task, self._flush_task):
+        for task in (self._warmup_task, self._flush_task, self._cache_flush_task):
             if task is not None:
                 task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
+        await self._flush_dirty_bars_to_cache()
         await self._provider.close()
         await self._notifier.close()
 
@@ -109,10 +117,9 @@ class SpreadHub:
 
     @staticmethod
     def _required_history_bars(cfg: SpreadConfig) -> int:
+        output_bars = 1000 if cfg.base_tf_sec >= 14400 else 2000
         if cfg.mode == "single":
-            return 500 if cfg.base_tf_sec >= 14400 else 1200
-        if cfg.base_tf_sec >= 14400:
-            return 500
+            return output_bars
         max_tf = max(
             cfg.tf1_sec if cfg.show1 else cfg.base_tf_sec,
             cfg.tf2_sec if cfg.show2 else cfg.base_tf_sec,
@@ -120,8 +127,62 @@ class SpreadHub:
             cfg.base_tf_sec,
         )
         max_len = max(cfg.len1, cfg.len2, cfg.len3)
-        needed = (max_tf // max(60, cfg.base_tf_sec)) * (max_len + 5)
-        return max(1200, min(6000, needed))
+        warmup = (max_tf // max(60, cfg.base_tf_sec)) * (max_len + 5)
+        return min(6500, output_bars + warmup)
+
+    async def _load_stream_history(self, sym: str, tf: int, bars_count: int) -> list[Bar]:
+        cached: list[Bar] = []
+        if self._candle_cache is not None:
+            cached = await asyncio.to_thread(self._candle_cache.get_bars, sym, tf, bars_count)
+
+        has_enough_cache = len(cached) >= int(bars_count * 0.85)
+        delta_from = (cached[-1].time - tf * 3) if has_enough_cache and cached else None
+
+        try:
+            fetched = await self._provider.get_history(sym, tf, bars_count=bars_count, from_ts=delta_from)
+        except Exception as exc:
+            if cached:
+                logger.warning("Provider history failed for (%s, %s), using %d cached bars: %s", sym, tf, len(cached), exc)
+                return cached
+            raise
+
+        if not fetched:
+            return cached
+
+        merged_map: dict[int, Bar] = {b.time: b for b in cached}
+        for b in fetched:
+            merged_map[b.time] = b
+        merged = [merged_map[t] for t in sorted(merged_map)]
+        if len(merged) > bars_count:
+            merged = merged[-bars_count:]
+
+        if self._candle_cache is not None:
+            if delta_from is not None:
+                await asyncio.to_thread(self._candle_cache.upsert_bars_batch, {(sym, tf): fetched}, prune=False)
+            else:
+                await asyncio.to_thread(self._candle_cache.upsert_bars_batch, {(sym, tf): merged}, prune=True)
+        return merged
+
+    async def _flush_dirty_bars_to_cache(self) -> None:
+        if self._candle_cache is None:
+            return
+        async with self._lock:
+            if not self._dirty_bars:
+                return
+            batches = {key: list(by_ts.values()) for key, by_ts in self._dirty_bars.items() if by_ts}
+            self._dirty_bars.clear()
+        if batches:
+            try:
+                await asyncio.to_thread(self._candle_cache.upsert_bars_batch, batches, prune=False)
+            except Exception as exc:
+                logger.warning("Failed flushing dirty bars to cache: %s", exc)
+
+    async def _cache_flush_loop(self) -> None:
+        while not self._closed:
+            await asyncio.sleep(60.0)
+            if self._closed:
+                break
+            await self._flush_dirty_bars_to_cache()
 
     async def sync_pane_subscriptions(self, pane: PaneRecord) -> dict[str, Any]:
         cfg = SpreadConfig.from_dict(pane.config)
@@ -162,7 +223,7 @@ class SpreadHub:
 
         fetched: list[tuple[tuple[str, int], list[Bar], bool]] = []
         for sym, tf, is_new in to_fetch:
-            bars = await self._provider.get_history(sym, tf, bars_count=bars_count)
+            bars = await self._load_stream_history(sym, tf, bars_count=bars_count)
             fetched.append(((sym, tf), bars, is_new))
 
         async with self._lock:
@@ -246,8 +307,8 @@ class SpreadHub:
                 series[-1] = bar
             elif not series or bar.time > series[-1].time:
                 series.append(bar)
-                if len(series) > 6500:
-                    del series[: len(series) - 6500]
+                if len(series) > 7000:
+                    del series[: len(series) - 7000]
             else:
                 replaced = False
                 for i in range(len(series) - 1, -1, -1):
@@ -258,6 +319,8 @@ class SpreadHub:
                 if not replaced:
                     series.append(bar)
                     series.sort(key=lambda b: b.time)
+            if self._candle_cache is not None:
+                self._dirty_bars[key][bar.time] = bar
 
             pane_ids = list(self._stream_panes.get(key, set()))
             for pid in pane_ids:
