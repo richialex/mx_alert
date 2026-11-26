@@ -1,6 +1,6 @@
 # Spread MTF Terminal (MOEX + Alor OpenAPI + Telegram Alerts)
 
-Веб-терминал для стат-арбитража на MOEX: перенос Pine Script индикатора [`spread_mtf.md`](spread_mtf.md) с поддержкой сетки до **6 графиков** в одном окне, авторизацией через **Telegram** и установкой **Telegram-алертов** двойным кликом по графику.
+Веб-терминал для стат-арбитража на MOEX: перенос Pine Script индикатора [`spread_mtf.md`](spread_mtf.md) с поддержкой сетки до **6 графиков** в одном окне, авторизацией через **Telegram** и установкой **Telegram-алертов**.
 
 ---
 
@@ -112,3 +112,13 @@ cp .env.example .env
 docker compose up -d --build
 ```
 Приложение будет доступно на порту `8000` (backend сам раздаёт собранный `frontend/dist`). Рекомендуется поставить перед ним Caddy или Nginx с HTTPS, чтобы работал Telegram Login Widget.
+
+cd /to/folder
+git fetch origin
+git reset --hard origin/main
+docker compose up -d --build
+
+
+cd /to/folder
+git pull
+docker compose up -d --build
