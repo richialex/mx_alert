@@ -17,6 +17,7 @@ import {
   ArrowUp,
   Bell,
   BellPlus,
+  Lock,
   Magnet,
   Maximize2,
   Minimize2,
@@ -27,6 +28,7 @@ import {
   Trash2,
   TrendingUp,
   Type,
+  Unlock,
   X,
 } from 'lucide-react';
 import {
@@ -268,6 +270,14 @@ export const SpreadChartPane: React.FC<Props> = ({
   const [ruler, setRuler] = useState<RulerState | null>(null);
   const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
   const [magnetEnabled, setMagnetEnabled] = useState(false);
+  const lockStorageKey = `spread_mtf_drawings_locked_${pane.id}`;
+  const [drawingsLocked, setDrawingsLocked] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(lockStorageKey) === '1';
+    } catch {
+      return false;
+    }
+  });
   const [pendingText, setPendingText] = useState<PendingTextState | null>(null);
   const [hoverCursor, setHoverCursor] = useState<'default' | 'crosshair' | 'move' | 'ns-resize'>('default');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -277,6 +287,7 @@ export const SpreadChartPane: React.FC<Props> = ({
 
   const activeToolRef = useRef<DrawingTool>(activeTool);
   const magnetRef = useRef<boolean>(magnetEnabled);
+  const drawingsLockedRef = useRef<boolean>(drawingsLocked);
   const pendingAnchorRef = useRef<{ t1: number; p1: number } | null>(null);
   const cbRef = useRef({
     onCreateAlert,
@@ -298,6 +309,15 @@ export const SpreadChartPane: React.FC<Props> = ({
   drawingsRef.current = drawings;
   activeToolRef.current = activeTool;
   magnetRef.current = magnetEnabled;
+  drawingsLockedRef.current = drawingsLocked;
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(lockStorageKey, drawingsLocked ? '1' : '0');
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [lockStorageKey, drawingsLocked]);
 
   const cfg: SpreadConfig = pane.config;
   const isSingle = cfg.mode === 'single';
@@ -606,10 +626,12 @@ export const SpreadChartPane: React.FC<Props> = ({
           return;
         }
       }
-      const hit = drawingsPrimitiveRef.current?.hitTestDetailed(x, y, 10);
-      if (hit) {
-        setHoverCursor(hit.kind === 'hline' ? 'ns-resize' : 'move');
-        return;
+      if (!drawingsLockedRef.current) {
+        const hit = drawingsPrimitiveRef.current?.hitTestDetailed(x, y, 10);
+        if (hit) {
+          setHoverCursor(hit.kind === 'hline' ? 'ns-resize' : 'move');
+          return;
+        }
       }
       setHoverCursor('default');
     };
@@ -734,9 +756,10 @@ export const SpreadChartPane: React.FC<Props> = ({
           return;
         }
 
-        // 2. Check drawings (with magnet if enabled)
-        const hit = drawingsPrimitiveRef.current?.hitTestDetailed(startX, startY, 10);
-        if (hit) {
+        // 2. Check drawings (only when drawings are unlocked; with magnet if enabled)
+        if (!drawingsLockedRef.current) {
+          const hit = drawingsPrimitiveRef.current?.hitTestDetailed(startX, startY, 10);
+          if (hit) {
           const targetDrawing = drawingsRef.current.find((d) => d.id === hit.id);
           const startCoords = getChartCoords(e.clientX, e.clientY, false);
           if (targetDrawing && startCoords) {
@@ -802,10 +825,11 @@ export const SpreadChartPane: React.FC<Props> = ({
             };
 
             activeMoveCleanup = onStop;
-            window.addEventListener('mousemove', onMove);
-            window.addEventListener('mouseup', onStop);
-            window.addEventListener('blur', onStop);
-            return;
+              window.addEventListener('mousemove', onMove);
+              window.addEventListener('mouseup', onStop);
+              window.addEventListener('blur', onStop);
+              return;
+            }
           }
         }
       }
@@ -921,11 +945,21 @@ export const SpreadChartPane: React.FC<Props> = ({
     };
 
     // Touch interaction support for mobile phones & tablets
+    let touchDragArmTimer: number | null = null;
     let touchLongPressTimer: number | null = null;
     let lastEmptyTap: { time: number; x: number; y: number } | null = null;
     let activeTouchSession:
       | { kind: 'empty'; startX: number; startY: number; moved: boolean }
-      | { kind: 'alert_drag'; alertId: string; startX: number; startY: number; lastPrice: number; moved: boolean }
+      | { kind: 'locked_drawing_press'; startX: number; startY: number }
+      | {
+          kind: 'alert_drag';
+          alertId: string;
+          startX: number;
+          startY: number;
+          lastPrice: number;
+          armed: boolean;
+          moved: boolean;
+        }
       | {
           kind: 'drawing_drag';
           hitId: string;
@@ -936,6 +970,7 @@ export const SpreadChartPane: React.FC<Props> = ({
           startCoords: { x: number; y: number; price: number; time: number | null };
           orig: DrawingData;
           nextData: DrawingData;
+          armed: boolean;
           moved: boolean;
         }
       | {
@@ -955,6 +990,14 @@ export const SpreadChartPane: React.FC<Props> = ({
       }
     };
 
+    const clearTouchTimers = () => {
+      if (touchDragArmTimer !== null) {
+        window.clearTimeout(touchDragArmTimer);
+        touchDragArmTimer = null;
+      }
+      clearLongPress();
+    };
+
     const restoreTouchScroll = () => {
       chart.applyOptions({
         handleScroll: { horzTouchDrag: true, vertTouchDrag: true },
@@ -963,7 +1006,7 @@ export const SpreadChartPane: React.FC<Props> = ({
 
     const handleTouchStart = (e: TouchEvent) => {
       if (e.touches.length !== 1) {
-        clearLongPress();
+        clearTouchTimers();
         activeTouchSession = null;
         restoreTouchScroll();
         return;
@@ -1055,42 +1098,66 @@ export const SpreadChartPane: React.FC<Props> = ({
       }
 
       // Cursor mode: check alert or drawing hit first (16px forgiving touch target)
+      // Touch drag arms only after holding 260ms so accidental taps/swipes pan naturally.
       const rect = el.getBoundingClientRect();
       const startX = touch.clientX - rect.left;
       const startY = touch.clientY - rect.top;
 
       const hitAlert = findAlertHit(startY, 16);
       if (hitAlert) {
-        e.preventDefault();
-        chart.applyOptions({ handleScroll: { horzTouchDrag: false, vertTouchDrag: false } });
-        const alertId = hitAlert.id;
-        activeTouchSession = {
+        const session: Extract<NonNullable<typeof activeTouchSession>, { kind: 'alert_drag' }> = {
           kind: 'alert_drag',
-          alertId,
+          alertId: hitAlert.id,
           startX: touch.clientX,
           startY: touch.clientY,
           lastPrice: hitAlert.price,
+          armed: false,
           moved: false,
         };
-        clearLongPress();
+        activeTouchSession = session;
+        clearTouchTimers();
+        touchDragArmTimer = window.setTimeout(() => {
+          touchDragArmTimer = null;
+          if (activeTouchSession !== session) return;
+          session.armed = true;
+          chart.applyOptions({ handleScroll: { horzTouchDrag: false, vertTouchDrag: false } });
+          navigator.vibrate?.(12);
+        }, 260);
         touchLongPressTimer = window.setTimeout(() => {
           touchLongPressTimer = null;
+          if (activeTouchSession !== session) return;
+          clearTouchTimers();
           activeTouchSession = null;
           restoreTouchScroll();
           openContextMenuAt(touch.clientX, touch.clientY, 20);
-        }, 480);
+        }, 650);
         return;
       }
 
       const hit = drawingsPrimitiveRef.current?.hitTestDetailed(startX, startY, 16);
       if (hit) {
+        if (drawingsLockedRef.current) {
+          const lockedSession = {
+            kind: 'locked_drawing_press' as const,
+            startX: touch.clientX,
+            startY: touch.clientY,
+          };
+          activeTouchSession = lockedSession;
+          clearTouchTimers();
+          touchLongPressTimer = window.setTimeout(() => {
+            touchLongPressTimer = null;
+            if (activeTouchSession !== lockedSession) return;
+            activeTouchSession = null;
+            openContextMenuAt(touch.clientX, touch.clientY, 20);
+          }, 650);
+          return;
+        }
+
         const targetDrawing = drawingsRef.current.find((d) => d.id === hit.id);
         const startCoords = getChartCoords(touch.clientX, touch.clientY, false);
         if (targetDrawing && startCoords) {
-          e.preventDefault();
-          chart.applyOptions({ handleScroll: { horzTouchDrag: false, vertTouchDrag: false } });
           const orig = { ...targetDrawing.data };
-          activeTouchSession = {
+          const session: Extract<NonNullable<typeof activeTouchSession>, { kind: 'drawing_drag' }> = {
             kind: 'drawing_drag',
             hitId: hit.id,
             hitKind: hit.kind,
@@ -1100,16 +1167,27 @@ export const SpreadChartPane: React.FC<Props> = ({
             startCoords,
             orig,
             nextData: { ...orig },
+            armed: false,
             moved: false,
           };
-          clearLongPress();
+          activeTouchSession = session;
+          clearTouchTimers();
+          touchDragArmTimer = window.setTimeout(() => {
+            touchDragArmTimer = null;
+            if (activeTouchSession !== session) return;
+            session.armed = true;
+            chart.applyOptions({ handleScroll: { horzTouchDrag: false, vertTouchDrag: false } });
+            navigator.vibrate?.(12);
+          }, 260);
           touchLongPressTimer = window.setTimeout(() => {
             touchLongPressTimer = null;
+            if (activeTouchSession !== session) return;
+            clearTouchTimers();
             drawingsPrimitiveRef.current?.setDragOverride(null, null);
             activeTouchSession = null;
             restoreTouchScroll();
             openContextMenuAt(touch.clientX, touch.clientY, 20);
-          }, 480);
+          }, 650);
           return;
         }
       }
@@ -1130,6 +1208,14 @@ export const SpreadChartPane: React.FC<Props> = ({
       if (activeTouchSession.kind === 'empty') {
         if (Math.hypot(touch.clientX - activeTouchSession.startX, touch.clientY - activeTouchSession.startY) > 12) {
           activeTouchSession.moved = true;
+        }
+        return;
+      }
+
+      if (activeTouchSession.kind === 'locked_drawing_press') {
+        if (Math.hypot(touch.clientX - activeTouchSession.startX, touch.clientY - activeTouchSession.startY) > 10) {
+          clearTouchTimers();
+          activeTouchSession = null;
         }
         return;
       }
@@ -1157,10 +1243,19 @@ export const SpreadChartPane: React.FC<Props> = ({
       }
 
       const dist = Math.hypot(touch.clientX - activeTouchSession.startX, touch.clientY - activeTouchSession.startY);
-      if (dist > 8) {
+      if (!activeTouchSession.armed) {
+        // Fast swipe before drag delay arms -> let chart pan normally
+        if (dist > 10) {
+          clearTouchTimers();
+          activeTouchSession = null;
+        }
+        return;
+      }
+
+      if (dist > 6) {
         clearLongPress();
       }
-      if (!activeTouchSession.moved && dist <= 8) return;
+      if (!activeTouchSession.moved && dist <= 6) return;
 
       e.preventDefault();
       activeTouchSession.moved = true;
@@ -1206,7 +1301,7 @@ export const SpreadChartPane: React.FC<Props> = ({
     };
 
     const handleTouchEnd = (e: TouchEvent) => {
-      clearLongPress();
+      clearTouchTimers();
       restoreTouchScroll();
       const session = activeTouchSession;
       activeTouchSession = null;
@@ -1268,7 +1363,7 @@ export const SpreadChartPane: React.FC<Props> = ({
     };
 
     const handleTouchCancel = () => {
-      clearLongPress();
+      clearTouchTimers();
       restoreTouchScroll();
       drawingsPrimitiveRef.current?.setDragOverride(null, null);
       activeTouchSession = null;
@@ -1286,7 +1381,7 @@ export const SpreadChartPane: React.FC<Props> = ({
     el.addEventListener('touchcancel', handleTouchCancel, true);
 
     return () => {
-      clearLongPress();
+      clearTouchTimers();
       restoreTouchScroll();
       activeMoveCleanup?.();
       el.removeEventListener('dblclick', handleDblClick);
@@ -1686,6 +1781,18 @@ export const SpreadChartPane: React.FC<Props> = ({
             }
           >
             <Magnet size={19} />
+          </button>
+          <button
+            type="button"
+            className={`draw-tool-btn ${drawingsLocked ? 'lock-active' : ''}`}
+            onClick={() => setDrawingsLocked((v) => !v)}
+            title={
+              drawingsLocked
+                ? 'Объекты рисования заблокированы (кроме алертов)'
+                : 'Заблокировать объекты рисования (кроме алертов)'
+            }
+          >
+            {drawingsLocked ? <Lock size={19} /> : <Unlock size={19} />}
           </button>
           {drawings.length > 0 && (
             <button

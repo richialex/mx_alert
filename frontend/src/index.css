@@ -538,6 +538,12 @@ body,
   color: var(--amber);
 }
 
+.draw-tool-btn.lock-active {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(239, 68, 68, 0.6);
+  color: var(--red);
+}
+
 .draw-tool-divider {
   width: 26px;
   height: 1px;
