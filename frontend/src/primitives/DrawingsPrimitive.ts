@@ -2,6 +2,7 @@ import {
   IChartApi,
   ISeriesApi,
   ISeriesPrimitive,
+  ISeriesPrimitiveAxisView,
   ISeriesPrimitivePaneRenderer,
   ISeriesPrimitivePaneView,
   Logical,
@@ -84,6 +85,49 @@ function formatRangeDiff(diff: number, basePrice: number): string {
   return `${sign}${diff.toFixed(decimals)}`;
 }
 
+function getRayColor(d: DrawingData, isLight: boolean): string {
+  return d.color || (isLight ? '#7c3aed' : '#a78bfa');
+}
+
+class RayPriceAxisView implements ISeriesPrimitiveAxisView {
+  private _price: number;
+  private _color: string;
+  private _coord: number | null = null;
+
+  constructor(price: number, color: string) {
+    this._price = price;
+    this._color = color;
+  }
+
+  update(series: ISeriesApi<'Candlestick'> | null) {
+    this._coord = series ? series.priceToCoordinate(this._price) : null;
+  }
+
+  coordinate(): number {
+    return this._coord ?? -1000;
+  }
+
+  visible(): boolean {
+    return this._coord !== null;
+  }
+
+  tickVisible(): boolean {
+    return false;
+  }
+
+  text(): string {
+    return this._price.toFixed(3);
+  }
+
+  backColor(): string {
+    return this._color;
+  }
+
+  textColor(): string {
+    return this._color.toLowerCase() === '#ffffff' ? '#0f172a' : '#ffffff';
+  }
+}
+
 class DrawingsRenderer implements ISeriesPrimitivePaneRenderer {
   private _items: RenderDrawing[];
   private _theme: ThemeMode;
@@ -130,28 +174,34 @@ class DrawingsRenderer implements ISeriesPrimitivePaneRenderer {
           ctx.fillStyle = '#f8fafc';
           ctx.fillText(label, 11 * hR, y1 - 5 * vR);
         } else if (item.kind === 'ray') {
-          const col = d.color || (isLight ? '#7c3aed' : '#a78bfa');
-          ctx.strokeStyle = item.isPreview ? colorToRgba(col, 0.7) : col;
-          ctx.lineWidth = lw;
-          applyDash(ctx, d.lineStyle ?? 'solid', hR);
-          ctx.beginPath();
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(w, y1);
-          ctx.stroke();
-          ctx.setLineDash([]);
+          const col = getRayColor(d, isLight);
+          if (x1 <= w) {
+            ctx.strokeStyle = item.isPreview ? colorToRgba(col, 0.7) : col;
+            ctx.lineWidth = lw;
+            applyDash(ctx, d.lineStyle ?? 'solid', hR);
+            ctx.beginPath();
+            ctx.moveTo(Math.max(0, x1), y1);
+            ctx.lineTo(w, y1);
+            ctx.stroke();
+            ctx.setLineDash([]);
 
-          ctx.fillStyle = col;
-          ctx.beginPath();
-          ctx.arc(x1, y1, 3.5 * hR, 0, Math.PI * 2);
-          ctx.fill();
+            if (x1 >= -8 * hR) {
+              ctx.fillStyle = col;
+              ctx.beginPath();
+              ctx.arc(x1, y1, 3.5 * hR, 0, Math.PI * 2);
+              ctx.fill();
+            }
 
-          const label = item.price1.toFixed(3);
-          ctx.font = `${Math.round(10 * vR)}px sans-serif`;
-          const tw = ctx.measureText(label).width;
-          ctx.fillStyle = colorToRgba(col, 0.9);
-          ctx.fillRect(x1 + 6 * hR, y1 - 16 * vR, tw + 8 * hR, 14 * vR);
-          ctx.fillStyle = '#f8fafc';
-          ctx.fillText(label, x1 + 10 * hR, y1 - 5 * vR);
+            const rayText = d.text?.trim();
+            if (rayText) {
+              const fontSize = d.fontSize ?? 12;
+              ctx.font = `600 ${Math.round(fontSize * vR)}px Inter, -apple-system, sans-serif`;
+              ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
+              ctx.textAlign = 'right';
+              ctx.fillText(rayText, w - 6 * hR, y1 - Math.max(5 * vR, lw / 2 + 4 * vR));
+              ctx.textAlign = 'left';
+            }
+          }
         } else if (item.kind === 'trendline') {
           const col = d.color || (isLight ? '#2563eb' : '#60a5fa');
           ctx.strokeStyle = item.isPreview ? colorToRgba(col, 0.7) : col;
@@ -349,6 +399,7 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
   private _series: ISeriesApi<'Candlestick'> | null = null;
   private _requestUpdate?: () => void;
   private _paneView = new DrawingsPaneView(this);
+  private _priceAxisViews: RayPriceAxisView[] = [];
   private _drawings: DrawingInfo[] = [];
   private _preview: { kind: DrawingKind; data: DrawingData } | null = null;
   private _dragOverride: { id: string; data: DrawingData } | null = null;
@@ -356,20 +407,37 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
   private _baseTfSec = 60;
   public theme: ThemeMode = 'dark';
 
+  private _rebuildPriceAxisViews() {
+    const isLight = this.theme === 'light';
+    const nextViews: RayPriceAxisView[] = [];
+    for (const d of this._drawings) {
+      if (d.kind !== 'ray') continue;
+      const effectiveData =
+        this._dragOverride && this._dragOverride.id === d.id ? this._dragOverride.data : d.data;
+      const view = new RayPriceAxisView(effectiveData.p1, getRayColor(effectiveData, isLight));
+      view.update(this._series);
+      nextViews.push(view);
+    }
+    this._priceAxisViews = nextViews;
+  }
+
   attached(param: SeriesAttachedParameter<Time>) {
     this._chart = param.chart;
     this._series = param.series as ISeriesApi<'Candlestick'>;
     this._requestUpdate = param.requestUpdate;
+    this._rebuildPriceAxisViews();
   }
 
   detached() {
     this._chart = null;
     this._series = null;
     this._requestUpdate = undefined;
+    this._priceAxisViews = [];
   }
 
   setTheme(theme: ThemeMode) {
     this.theme = theme;
+    this._rebuildPriceAxisViews();
     this._requestUpdate?.();
   }
 
@@ -381,6 +449,7 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
 
   setDrawings(drawings: DrawingInfo[]) {
     this._drawings = drawings;
+    this._rebuildPriceAxisViews();
     this._requestUpdate?.();
   }
 
@@ -391,15 +460,23 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
 
   setDragOverride(id: string | null, data: DrawingData | null) {
     this._dragOverride = id && data ? { id, data } : null;
+    this._rebuildPriceAxisViews();
     this._requestUpdate?.();
   }
 
   updateAllViews() {
     this._paneView.update();
+    for (const v of this._priceAxisViews) {
+      v.update(this._series);
+    }
   }
 
   paneViews(): readonly ISeriesPrimitivePaneView[] {
     return [this._paneView];
+  }
+
+  priceAxisViews(): readonly ISeriesPrimitiveAxisView[] {
+    return this._priceAxisViews;
   }
 
   public timeToX(ts: number): number | null {
@@ -510,6 +587,12 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
         }
         if (x >= it.x1 - 4 && Math.abs(y - it.y1) <= hitPad) {
           return { id: it.id, kind: it.kind, handle: 'body' };
+        }
+        if (it.data.text?.trim()) {
+          const textTop = it.y1 - (it.data.fontSize ?? 12) - 10;
+          if (x >= it.x1 - 4 && y >= textTop && y <= it.y1 + hitPad) {
+            return { id: it.id, kind: it.kind, handle: 'body' };
+          }
         }
       } else if (it.kind === 'marker_up' || it.kind === 'marker_down') {
         const radius = Math.max(14, (it.data.size ?? 7) + 8);

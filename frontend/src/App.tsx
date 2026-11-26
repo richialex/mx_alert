@@ -9,6 +9,7 @@ import { ToastContainer } from './components/ToastContainer';
 import { TopBar } from './components/TopBar';
 import {
   AlertInfo,
+  AlertStyle,
   BgSignal,
   DrawingData,
   DrawingInfo,
@@ -186,7 +187,7 @@ export function App() {
         api
           .getPaneSnapshot(p.id)
           .then((res) => setSnapshots((prev) => ({ ...prev, [p.id]: res.snapshot })))
-          .catch(() => {})
+          .catch(() => { })
           .finally(() => {
             inFlightPanesRef.current.delete(p.id);
           });
@@ -273,7 +274,7 @@ export function App() {
     setAlerts([]);
     setDrawings([]);
     setSnapshots({});
-    api.getHealth().then(setHealth).catch(() => {});
+    api.getHealth().then(setHealth).catch(() => { });
   };
 
   const handleLayoutChange = async (nextLayout: LayoutType) => {
@@ -319,14 +320,14 @@ export function App() {
     setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
   };
 
-  const handleCreateAlert = async (paneId: string, price: number) => {
-    const res = await api.createAlert(paneId, price);
+  const handleCreateAlert = async (paneId: string, price: number, style?: AlertStyle) => {
+    const res = await api.createAlert(paneId, price, style);
     setAlerts((prev) => (prev.some((a) => a.id === res.alert.id) ? prev : [...prev, res.alert]));
-    pushToast('Алерт установлен', `Уровень ${res.alert.price.toFixed(4)} сохранён (ПКМ — удалить, ЛКМ — подвинуть)`, 'info');
+    pushToast('Алерт установлен', `Уровень ${res.alert.price.toFixed(4)} сохранён (ПКМ — стиль / удалить, ЛКМ — подвинуть)`, 'info');
   };
 
-  const handleUpdateAlert = async (alertId: string, price: number) => {
-    const res = await api.updateAlert(alertId, price);
+  const handleUpdateAlert = async (alertId: string, update: { price?: number; style?: AlertStyle }) => {
+    const res = await api.updateAlert(alertId, update);
     setAlerts((prev) => prev.map((a) => (a.id === res.alert.id ? res.alert : a)));
   };
 

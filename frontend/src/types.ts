@@ -90,6 +90,12 @@ export interface PaneInfo {
   config: SpreadConfig;
 }
 
+export interface AlertStyle {
+  color?: string;
+  lineWidth?: 1 | 2 | 3 | 4;
+  lineStyle?: 'solid' | 'dashed' | 'dotted';
+}
+
 export interface AlertInfo {
   id: string;
   paneId: string;
@@ -97,6 +103,7 @@ export interface AlertInfo {
   direction: 'above' | 'below';
   active: boolean;
   createdAt: number;
+  style?: AlertStyle;
 }
 
 export interface DrawingData {

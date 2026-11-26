@@ -66,12 +66,20 @@ class LayoutUpdateRequest(BaseModel):
     layout: str = Field(pattern="^(1x1|2x1|2x2|3x2)$")
 
 
+class AlertStyle(BaseModel):
+    color: str | None = None
+    lineWidth: Literal[1, 2, 3, 4] | None = None
+    lineStyle: Literal["solid", "dashed", "dotted"] | None = None
+
+
 class CreateAlertRequest(BaseModel):
     price: float
+    style: AlertStyle | None = None
 
 
 class UpdateAlertRequest(BaseModel):
-    price: float
+    price: float | None = None
+    style: AlertStyle | None = None
 
 
 class CreateDrawingRequest(BaseModel):
@@ -119,6 +127,7 @@ def _serialize_alert(a: AlertRecord) -> dict[str, Any]:
         "direction": a.direction,
         "active": a.active,
         "createdAt": a.created_at,
+        "style": a.style,
     }
 
 
@@ -398,7 +407,14 @@ def create_app(
         snapshot = await hub.ensure_pane_ready(pane)
         last_price = snapshot.get("lastPrice")
         direction = "above" if (last_price is None or payload.price >= float(last_price)) else "below"
-        alert = db.create_alert(user_id=user_id, pane_id=pane_id, price=payload.price, direction=direction)
+        style_dict = payload.style.model_dump(exclude_none=True) if payload.style else None
+        alert = db.create_alert(
+            user_id=user_id,
+            pane_id=pane_id,
+            price=payload.price,
+            direction=direction,
+            style=style_dict,
+        )
         serialized = _serialize_alert(alert)
         await hub.broadcast_user(user_id, {"type": "alert_created", "alert": serialized})
         return {"alert": serialized}
@@ -416,8 +432,10 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
         snapshot = await hub.ensure_pane_ready(pane)
         last_price = snapshot.get("lastPrice")
-        direction = "above" if (last_price is None or payload.price >= float(last_price)) else "below"
-        updated = db.update_alert(alert_id, user_id, payload.price, direction)
+        next_price = payload.price if payload.price is not None else alert.price
+        next_style = payload.style.model_dump(exclude_none=True) if payload.style is not None else None
+        direction = "above" if (last_price is None or next_price >= float(last_price)) else "below"
+        updated = db.update_alert(alert_id, user_id, next_price, direction, style=next_style)
         if not updated:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
         serialized = _serialize_alert(updated)

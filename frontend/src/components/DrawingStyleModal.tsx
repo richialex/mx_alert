@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import { DrawingData, DrawingInfo, DrawingKind } from '../types';
+import { saveDrawingPreset } from '../toolPresets';
 
 interface Props {
   drawing: DrawingInfo;
@@ -59,7 +60,9 @@ export const DrawingStyleModal: React.FC<Props> = ({ drawing, onClose, onSave })
     color: drawing.data.color ?? defaultColorForKind(drawing.kind),
     lineWidth: drawing.data.lineWidth ?? 2,
     lineStyle: drawing.data.lineStyle ?? (drawing.kind === 'hline' ? 'dashed' : 'solid'),
-    fontSize: drawing.data.fontSize ?? (drawing.kind === 'price_range' ? 12 : 11),
+    fontSize:
+      drawing.data.fontSize ??
+      (drawing.kind === 'price_range' || drawing.kind === 'ray' ? 12 : 11),
     size: drawing.data.size ?? 7,
     fillOpacity: drawing.data.fillOpacity ?? (drawing.kind === 'price_range' ? 0.06 : 0.14),
   }));
@@ -74,6 +77,7 @@ export const DrawingStyleModal: React.FC<Props> = ({ drawing, onClose, onSave })
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    saveDrawingPreset(drawing.kind, data);
     onSave(drawing.id, data);
     onClose();
   };
@@ -171,20 +175,25 @@ export const DrawingStyleModal: React.FC<Props> = ({ drawing, onClose, onSave })
             </div>
           )}
 
-          {drawing.kind === 'text' && (
+          {(drawing.kind === 'text' || drawing.kind === 'ray') && (
             <div className="settings-section">
               <label className="field">
-                <span>Текст</span>
+                <span>
+                  {drawing.kind === 'ray'
+                    ? 'Текст (у шкалы цен, опционально)'
+                    : 'Текст'}
+                </span>
                 <input
                   type="text"
                   value={data.text ?? ''}
                   onChange={(e) => setData((p) => ({ ...p, text: e.target.value }))}
+                  placeholder={drawing.kind === 'ray' ? 'Например: 50 или Цель' : ''}
                 />
               </label>
             </div>
           )}
 
-          {(drawing.kind === 'text' || drawing.kind === 'price_range') && (
+          {(drawing.kind === 'text' || drawing.kind === 'price_range' || drawing.kind === 'ray') && (
             <div className="settings-section">
               <div className="section-title">Размер шрифта</div>
               <div className="style-btn-group">

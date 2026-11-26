@@ -132,31 +132,45 @@ def test_api_workspace_snapshot_and_alerts(tmp_path: Path):
 
         pane_id = spread_pane["id"]
 
-        # Create alert above current price, update via drag (PUT), then delete it
+        # Create alert above current price with custom style, update price (preserves style), update style, then delete
         target_price = float(snap["lastPrice"]) + 1.5
-        r_alert = client.post(f"/api/panes/{pane_id}/alerts", json={"price": target_price})
+        r_alert = client.post(
+            f"/api/panes/{pane_id}/alerts",
+            json={"price": target_price, "style": {"color": "#2962ff", "lineWidth": 2, "lineStyle": "solid"}},
+        )
         assert r_alert.status_code == 200
         alert = r_alert.json()["alert"]
         assert alert["direction"] == "above"
+        assert alert["style"] == {"color": "#2962ff", "lineWidth": 2, "lineStyle": "solid"}
 
         new_alert_price = float(snap["lastPrice"]) - 1.5
         r_upd_alert = client.put(f"/api/alerts/{alert['id']}", json={"price": new_alert_price})
         assert r_upd_alert.status_code == 200
         assert r_upd_alert.json()["alert"]["direction"] == "below"
         assert r_upd_alert.json()["alert"]["price"] == new_alert_price
+        assert r_upd_alert.json()["alert"]["style"] == {"color": "#2962ff", "lineWidth": 2, "lineStyle": "solid"}
+
+        r_upd_style = client.put(
+            f"/api/alerts/{alert['id']}",
+            json={"style": {"color": "#dc2626", "lineWidth": 3, "lineStyle": "dotted"}},
+        )
+        assert r_upd_style.status_code == 200
+        assert r_upd_style.json()["alert"]["price"] == new_alert_price
+        assert r_upd_style.json()["alert"]["style"] == {"color": "#dc2626", "lineWidth": 3, "lineStyle": "dotted"}
 
         r_del = client.delete(f"/api/alerts/{alert['id']}")
         assert r_del.status_code == 200
         assert r_del.json()["ok"] is True
 
-        # Drawing CRUD (hline, ray, text) + update (drag)
+        # Drawing CRUD (hline, ray with text, price_range, text) + update (drag)
         r_draw1 = client.post(
             f"/api/panes/{pane_id}/drawings",
-            json={"kind": "ray", "data": {"t1": 1700000000, "p1": 101.5}},
+            json={"kind": "ray", "data": {"t1": 1700000000, "p1": 101.5, "text": "50"}},
         )
         assert r_draw1.status_code == 200
         d1 = r_draw1.json()["drawing"]
         assert d1["kind"] == "ray"
+        assert d1["data"]["text"] == "50"
 
         r_upd_draw = client.put(
             f"/api/drawings/{d1['id']}",

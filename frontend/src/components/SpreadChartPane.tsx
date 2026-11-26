@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import {
   AlertInfo,
+  AlertStyle,
   DrawingData,
   DrawingInfo,
   DrawingKind,
@@ -40,7 +41,9 @@ import {
 import { DrawingsPrimitive } from '../primitives/DrawingsPrimitive';
 import { HtfCandlesPrimitive } from '../primitives/HtfCandlesPrimitive';
 import { SignalBgPrimitive } from '../primitives/SignalBgPrimitive';
+import { AlertStyleModal } from './AlertStyleModal';
 import { DrawingStyleModal } from './DrawingStyleModal';
+import { getAlertPreset, getDrawingPreset } from '../toolPresets';
 
 interface Props {
   pane: PaneInfo;
@@ -51,8 +54,8 @@ interface Props {
   onOpenSettings: (pane: PaneInfo) => void;
   onDeletePane: (paneId: string) => void;
   onChangeTf: (paneId: string, baseTfSec: number) => void;
-  onCreateAlert: (paneId: string, price: number) => void;
-  onUpdateAlert: (alertId: string, price: number) => void;
+  onCreateAlert: (paneId: string, price: number, style?: AlertStyle) => void;
+  onUpdateAlert: (alertId: string, update: { price?: number; style?: AlertStyle }) => void;
   onDeleteAlert: (alertId: string) => void;
   onCreateDrawing: (paneId: string, kind: DrawingKind, data: DrawingData) => void;
   onUpdateDrawing: (drawingId: string, data: DrawingData) => void;
@@ -145,6 +148,12 @@ const DRAWING_TOOLS: Array<{ id: DrawingTool; label: string; icon: React.ReactNo
   { id: 'marker_down', label: 'Значок вниз ▼', icon: <ArrowDown size={19} /> },
 ];
 
+function toChartLineStyle(style?: 'solid' | 'dashed' | 'dotted'): LineStyle {
+  if (style === 'solid') return LineStyle.Solid;
+  if (style === 'dotted') return LineStyle.Dotted;
+  return LineStyle.Dashed;
+}
+
 function formatLevel(
   show: boolean,
   active: boolean,
@@ -224,6 +233,7 @@ export const SpreadChartPane: React.FC<Props> = ({
   const [hoverCursor, setHoverCursor] = useState<'default' | 'crosshair' | 'move' | 'ns-resize'>('default');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [stylingDrawing, setStylingDrawing] = useState<DrawingInfo | null>(null);
+  const [stylingAlert, setStylingAlert] = useState<AlertInfo | null>(null);
 
   const activeToolRef = useRef<DrawingTool>(activeTool);
   const magnetRef = useRef<boolean>(magnetEnabled);
@@ -429,7 +439,7 @@ export const SpreadChartPane: React.FC<Props> = ({
       // Double-click alerts intentionally DO NOT use magnet
       const coords = getChartCoords(e.clientX, e.clientY, false);
       if (!coords) return;
-      cbRef.current.onCreateAlert(pane.id, coords.price);
+      cbRef.current.onCreateAlert(pane.id, coords.price, getAlertPreset());
     };
 
     const handleClick = (e: MouseEvent) => {
@@ -440,8 +450,11 @@ export const SpreadChartPane: React.FC<Props> = ({
       const coords = getChartCoords(e.clientX, e.clientY, true);
       if (!coords) return;
 
+      const preset = getDrawingPreset(tool);
+
       if (tool === 'hline') {
         cbRef.current.onCreateDrawing(pane.id, 'hline', {
+          ...preset,
           t1: coords.time ?? Math.floor(Date.now() / 1000),
           p1: coords.price,
         });
@@ -454,6 +467,7 @@ export const SpreadChartPane: React.FC<Props> = ({
       if (tool === 'ray') {
         // Strictly horizontal ray starting at click (t1, p1)
         cbRef.current.onCreateDrawing(pane.id, 'ray', {
+          ...preset,
           t1: coords.time,
           p1: coords.price,
         });
@@ -462,7 +476,11 @@ export const SpreadChartPane: React.FC<Props> = ({
       }
 
       if (tool === 'marker_up' || tool === 'marker_down') {
-        cbRef.current.onCreateDrawing(pane.id, tool, { t1: coords.time, p1: coords.price });
+        cbRef.current.onCreateDrawing(pane.id, tool, {
+          ...preset,
+          t1: coords.time,
+          p1: coords.price,
+        });
         setActiveTool('cursor');
         return;
       }
@@ -483,13 +501,14 @@ export const SpreadChartPane: React.FC<Props> = ({
         pendingAnchorRef.current = { t1: coords.time, p1: coords.price };
         drawingsPrimitiveRef.current?.setPreview({
           kind: tool,
-          data: { t1: coords.time, p1: coords.price, t2: coords.time, p2: coords.price },
+          data: { ...preset, t1: coords.time, p1: coords.price, t2: coords.time, p2: coords.price },
         });
       } else {
         const anchor = pendingAnchorRef.current;
         pendingAnchorRef.current = null;
         drawingsPrimitiveRef.current?.setPreview(null);
         cbRef.current.onCreateDrawing(pane.id, tool, {
+          ...preset,
           t1: anchor.t1,
           p1: anchor.p1,
           t2: coords.time,
@@ -505,9 +524,11 @@ export const SpreadChartPane: React.FC<Props> = ({
       if (anchor && (tool === 'trendline' || tool === 'rect' || tool === 'price_range')) {
         const coords = getChartCoords(e.clientX, e.clientY, true);
         if (coords && coords.time !== null) {
+          const preset = getDrawingPreset(tool);
           drawingsPrimitiveRef.current?.setPreview({
             kind: tool,
             data: {
+              ...preset,
               t1: anchor.t1,
               p1: anchor.p1,
               t2: coords.time,
@@ -651,7 +672,7 @@ export const SpreadChartPane: React.FC<Props> = ({
             window.removeEventListener('blur', onStop);
             activeMoveCleanup = null;
             if (moved) {
-              cbRef.current.onUpdateAlert(alertId, latestPrice);
+              cbRef.current.onUpdateAlert(alertId, { price: latestPrice });
             }
           };
 
@@ -1007,21 +1028,24 @@ export const SpreadChartPane: React.FC<Props> = ({
     for (const a of alerts) {
       const existing = priceLinesRef.current.get(a.id);
       const title = `🔔 ${a.direction === 'above' ? '▲' : '▼'}`;
+      const color = a.style?.color || (isLight ? '#ea580c' : '#f59e0b');
+      const lineWidth = (a.style?.lineWidth ?? (isLight ? 2 : 1)) as 1 | 2 | 3 | 4;
+      const lineStyle = toChartLineStyle(a.style?.lineStyle ?? 'dashed');
       if (existing) {
-        existing.applyOptions({ price: a.price, title });
+        existing.applyOptions({ price: a.price, title, color, lineWidth, lineStyle });
       } else {
         const line = series.createPriceLine({
           price: a.price,
-          color: '#f59e0b',
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
+          color,
+          lineWidth,
+          lineStyle,
           axisLabelVisible: true,
           title,
         });
         priceLinesRef.current.set(a.id, line);
       }
     }
-  }, [alerts]);
+  }, [alerts, isLight]);
 
   const tbl = !isSingle ? snapshot?.table : null;
 
@@ -1030,6 +1054,7 @@ export const SpreadChartPane: React.FC<Props> = ({
     const label = pendingText.value.trim();
     if (label) {
       onCreateDrawing(pane.id, 'text', {
+        ...getDrawingPreset('text'),
         t1: pendingText.t1,
         p1: pendingText.p1,
         text: label,
@@ -1251,7 +1276,7 @@ export const SpreadChartPane: React.FC<Props> = ({
                         e.preventDefault();
                         const val = Number(contextMenu.editingPrice);
                         if (Number.isFinite(val)) {
-                          onUpdateAlert(contextMenu.alert.id, Number(val.toFixed(4)));
+                          onUpdateAlert(contextMenu.alert.id, { price: Number(val.toFixed(4)) });
                         }
                         setContextMenu(null);
                       }}
@@ -1272,19 +1297,31 @@ export const SpreadChartPane: React.FC<Props> = ({
                       </button>
                     </form>
                   ) : (
-                    <button
-                      type="button"
-                      className="context-menu-item"
-                      onClick={() =>
-                        setContextMenu((cm) =>
-                          cm && cm.target === 'alert'
-                            ? { ...cm, editingPrice: String(cm.alert.price) }
-                            : cm,
-                        )
-                      }
-                    >
-                      Изменить цену...
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="context-menu-item"
+                        onClick={() =>
+                          setContextMenu((cm) =>
+                            cm && cm.target === 'alert'
+                              ? { ...cm, editingPrice: String(cm.alert.price) }
+                              : cm,
+                          )
+                        }
+                      >
+                        Изменить цену...
+                      </button>
+                      <button
+                        type="button"
+                        className="context-menu-item"
+                        onClick={() => {
+                          setStylingAlert(contextMenu.alert);
+                          setContextMenu(null);
+                        }}
+                      >
+                        Настройки стиля...
+                      </button>
+                    </>
                   )}
                   <button
                     type="button"
@@ -1376,6 +1413,15 @@ export const SpreadChartPane: React.FC<Props> = ({
           drawing={stylingDrawing}
           onClose={() => setStylingDrawing(null)}
           onSave={onUpdateDrawing}
+        />
+      )}
+
+      {stylingAlert && (
+        <AlertStyleModal
+          alert={stylingAlert}
+          isLight={isLight}
+          onClose={() => setStylingAlert(null)}
+          onSave={(alertId, style) => onUpdateAlert(alertId, { style })}
         />
       )}
     </div>

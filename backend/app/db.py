@@ -5,7 +5,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -102,6 +102,7 @@ class AlertRecord:
     active: bool
     created_at: int
     triggered_at: int | None
+    style: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -158,6 +159,7 @@ class Database:
                     active INTEGER NOT NULL DEFAULT 1,
                     created_at INTEGER NOT NULL,
                     triggered_at INTEGER,
+                    style_json TEXT,
                     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
                     FOREIGN KEY(pane_id) REFERENCES panes(id) ON DELETE CASCADE
                 );
@@ -178,6 +180,9 @@ class Database:
                     ON drawings(pane_id);
                 """
             )
+            alert_cols = {r["name"] for r in cur.execute("PRAGMA table_info(alerts)").fetchall()}
+            if "style_json" not in alert_cols:
+                cur.execute("ALTER TABLE alerts ADD COLUMN style_json TEXT")
             self._conn.commit()
 
     def close(self) -> None:
@@ -203,6 +208,7 @@ class Database:
         )
 
     def _row_to_alert(self, row: sqlite3.Row) -> AlertRecord:
+        raw_style = row["style_json"] if "style_json" in row.keys() else None
         return AlertRecord(
             id=row["id"],
             user_id=row["user_id"],
@@ -212,6 +218,7 @@ class Database:
             active=bool(row["active"]),
             created_at=row["created_at"],
             triggered_at=row["triggered_at"],
+            style=json.loads(raw_style) if raw_style else {},
         )
 
     def _row_to_drawing(self, row: sqlite3.Row) -> DrawingRecord:
@@ -407,17 +414,19 @@ class Database:
         pane_id: str,
         price: float,
         direction: str,
+        style: dict[str, Any] | None = None,
     ) -> AlertRecord:
         alert_id = uuid.uuid4().hex
         now = int(time.time())
+        style_json = json.dumps(style) if style else None
         with self._lock:
             cur = self._conn.cursor()
             cur.execute(
                 """
-                INSERT INTO alerts (id, user_id, pane_id, price, direction, active, created_at, triggered_at)
-                VALUES (?, ?, ?, ?, ?, 1, ?, NULL)
+                INSERT INTO alerts (id, user_id, pane_id, price, direction, active, created_at, triggered_at, style_json)
+                VALUES (?, ?, ?, ?, ?, 1, ?, NULL, ?)
                 """,
-                (alert_id, user_id, pane_id, float(price), direction, now),
+                (alert_id, user_id, pane_id, float(price), direction, now, style_json),
             )
             self._conn.commit()
             row = cur.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
@@ -457,13 +466,20 @@ class Database:
         user_id: str,
         price: float,
         direction: str,
+        style: dict[str, Any] | None = None,
     ) -> AlertRecord | None:
         with self._lock:
             cur = self._conn.cursor()
-            cur.execute(
-                "UPDATE alerts SET price = ?, direction = ? WHERE id = ? AND user_id = ? AND active = 1",
-                (float(price), direction, alert_id, user_id),
-            )
+            if style is not None:
+                cur.execute(
+                    "UPDATE alerts SET price = ?, direction = ?, style_json = ? WHERE id = ? AND user_id = ? AND active = 1",
+                    (float(price), direction, json.dumps(style) if style else None, alert_id, user_id),
+                )
+            else:
+                cur.execute(
+                    "UPDATE alerts SET price = ?, direction = ? WHERE id = ? AND user_id = ? AND active = 1",
+                    (float(price), direction, alert_id, user_id),
+                )
             self._conn.commit()
             if cur.rowcount == 0:
                 return None

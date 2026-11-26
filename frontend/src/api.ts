@@ -1,5 +1,6 @@
 import {
   AlertInfo,
+  AlertStyle,
   DrawingData,
   DrawingInfo,
   DrawingKind,
@@ -93,15 +94,18 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ config }),
     }),
-  createAlert: (paneId: string, price: number) =>
+  createAlert: (paneId: string, price: number, style?: AlertStyle) =>
     request<{ alert: AlertInfo }>(`/api/panes/${paneId}/alerts`, {
       method: 'POST',
-      body: JSON.stringify({ price }),
+      body: JSON.stringify({
+        price,
+        ...(style && Object.keys(style).length > 0 ? { style } : {}),
+      }),
     }),
-  updateAlert: (alertId: string, price: number) =>
+  updateAlert: (alertId: string, payload: { price?: number; style?: AlertStyle }) =>
     request<{ alert: AlertInfo }>(`/api/alerts/${alertId}`, {
       method: 'PUT',
-      body: JSON.stringify({ price }),
+      body: JSON.stringify(payload),
     }),
   deleteAlert: (alertId: string) =>
     request<{ ok: boolean }>(`/api/alerts/${alertId}`, {
