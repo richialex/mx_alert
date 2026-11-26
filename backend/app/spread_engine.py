@@ -1,0 +1,581 @@
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Literal
+from zoneinfo import ZoneInfo
+
+from .providers.base import Bar
+
+MSK = ZoneInfo("Europe/Moscow")
+MSK_OFFSET_SEC = 10800  # Europe/Moscow is permanently UTC+3 (no DST)
+
+
+@dataclass
+class SpreadConfig:
+    mode: Literal["single", "spread"] = "spread"
+    instrument1: str = "TATN"
+    instrument2: str = "TATNP"
+    multiplier: float = 100.0
+    spread_type: Literal["Divide", "Subtract"] = "Divide"
+    base_tf_sec: int = 60
+
+    len1: int = 50
+    mult1: float = 2.0
+    line1: bool = True
+
+    len2: int = 50
+    mult2: float = 3.0
+    line2: bool = True
+
+    len3: int = 50
+    mult3: float = 4.0
+    line3: bool = True
+
+    show_main: bool = True
+    main_col: str = "#14b8a6"
+    show_mid: bool = True
+
+    show1: bool = True
+    tf1_sec: int = 300
+    up1: str = "rgba(156, 163, 175, 0.25)"
+    dn1: str = "rgba(156, 163, 175, 0.15)"
+
+    show2: bool = True
+    tf2_sec: int = 900
+    up2: str = "rgba(59, 130, 246, 0.20)"
+    dn2: str = "rgba(59, 130, 246, 0.10)"
+
+    show3: bool = True
+    tf3_sec: int = 3600
+    up3: str = "rgba(249, 115, 22, 0.20)"
+    dn3: str = "rgba(249, 115, 22, 0.10)"
+
+    bb_t1: bool = False
+    bcol1: str = "#9ca3af"
+    bb_t2: bool = True
+    bcol2: str = "#3b82f6"
+    bb_t3: bool = True
+    bcol3: str = "#f97316"
+
+    use_bg: bool = True
+    up_col: str = "#ef4444"
+    dn_col: str = "#22c55e"
+    op1: int = 25
+    op2: int = 50
+    op3: int = 100
+
+    mtf_alerts_enabled: bool = False
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SpreadConfig:
+        valid_fields = cls.__dataclass_fields__.keys()
+        filtered = {k: v for k, v in data.items() if k in valid_fields}
+        cfg = cls(**filtered)
+        cfg.len1 = max(2, int(cfg.len1))
+        cfg.len2 = max(2, int(cfg.len2))
+        cfg.len3 = max(2, int(cfg.len3))
+        cfg.base_tf_sec = max(60, int(cfg.base_tf_sec))
+        cfg.tf1_sec = max(60, int(cfg.tf1_sec))
+        cfg.tf2_sec = max(60, int(cfg.tf2_sec))
+        cfg.tf3_sec = max(60, int(cfg.tf3_sec))
+        cfg.op1 = max(0, min(100, int(cfg.op1)))
+        cfg.op2 = max(0, min(100, int(cfg.op2)))
+        cfg.op3 = max(0, min(100, int(cfg.op3)))
+        if cfg.spread_type not in ("Divide", "Subtract"):
+            cfg.spread_type = "Divide"
+        if cfg.mode not in ("single", "spread"):
+            cfg.mode = "spread"
+        return cfg
+
+    def to_dict(self) -> dict[str, Any]:
+        return {k: getattr(self, k) for k in self.__dataclass_fields__}
+
+
+def moscow_bucket_start(ts: int, tf_sec: int) -> int:
+    """Equivalent of Pine `time(tf)` aligned to Europe/Moscow trading day."""
+    if tf_sec > 0 and 86400 % tf_sec == 0:
+        return ((ts + MSK_OFFSET_SEC) // tf_sec) * tf_sec - MSK_OFFSET_SEC
+    dt = datetime.fromtimestamp(ts, tz=MSK)
+    midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    if tf_sec >= 86400:
+        return int(midnight.timestamp())
+    sec_of_day = int((dt - midnight).total_seconds())
+    return int(midnight.timestamp()) + (sec_of_day // tf_sec) * tf_sec
+
+
+def align_pair_bars(bars1: list[Bar], bars2: list[Bar]) -> list[tuple[int, Bar, Bar]]:
+    """Merge two bar streams on sorted union of timestamps with forward-fill (like TradingView request.security)."""
+    map1 = {b.time: b for b in bars1}
+    map2 = {b.time: b for b in bars2}
+    all_times = sorted(set(map1.keys()) | set(map2.keys()))
+
+    last1: Bar | None = None
+    last2: Bar | None = None
+    aligned: list[tuple[int, Bar, Bar]] = []
+    for ts in all_times:
+        if ts in map1:
+            last1 = map1[ts]
+        else:
+            if last1 is not None:
+                last1 = Bar(ts, last1.close, last1.close, last1.close, last1.close, 0.0)
+        if ts in map2:
+            last2 = map2[ts]
+        else:
+            if last2 is not None:
+                last2 = Bar(ts, last2.close, last2.close, last2.close, last2.close, 0.0)
+        if last1 is not None and last2 is not None:
+            aligned.append((ts, last1, last2))
+    return aligned
+
+
+@dataclass
+class _TfStatsState:
+    tf_sec: int
+    length: int
+    closes: deque[float] = field(default_factory=deque)
+    last_t_start: int | None = None
+    ref: float | None = None
+    sum_d: float = 0.0
+    sum_d2: float = 0.0
+
+    def step(
+        self,
+        bar_index: int,
+        ts: int,
+        spread_close: float,
+        prev_close: float | None,
+        need: bool,
+        base_tf_sec: int,
+    ) -> tuple[float | None, float | None]:
+        t_start = moscow_bucket_start(ts, self.tf_sec)
+        is_new = self.last_t_start is None or t_start != self.last_t_start
+        ok = need and self.tf_sec >= base_tf_sec
+
+        mean: float | None = None
+        sd: float | None = None
+        if ok:
+            if is_new and bar_index > 0 and prev_close is not None:
+                if self.ref is None:
+                    self.ref = prev_close
+                if len(self.closes) >= self.length - 1:
+                    old = self.closes.popleft()
+                    d_old = old - self.ref
+                    self.sum_d -= d_old
+                    self.sum_d2 -= d_old * d_old
+                self.closes.append(prev_close)
+                d_new = prev_close - self.ref
+                self.sum_d += d_new
+                self.sum_d2 += d_new * d_new
+
+            n = len(self.closes) + 1
+            if n >= self.length:
+                ref = spread_close if self.ref is None else self.ref
+                d_cur = spread_close - ref
+                m_d = (self.sum_d + d_cur) / n
+                var = (self.sum_d2 + d_cur * d_cur) / n - m_d * m_d
+                mean = ref + m_d
+                sd = math.sqrt(max(var, 0.0))
+
+        self.last_t_start = t_start
+        return mean, sd
+
+
+class _RollingWindow:
+    def __init__(self, length: int) -> None:
+        self.length = length
+        self.values: deque[float] = deque()
+        self.ref: float | None = None
+        self.sum_d: float = 0.0
+        self.sum_d2: float = 0.0
+
+    def push_and_stats(self, val: float) -> tuple[float | None, float | None]:
+        if self.ref is None:
+            self.ref = val
+        if len(self.values) >= self.length:
+            old = self.values.popleft()
+            d_old = old - self.ref
+            self.sum_d -= d_old
+            self.sum_d2 -= d_old * d_old
+        self.values.append(val)
+        d_new = val - self.ref
+        self.sum_d += d_new
+        self.sum_d2 += d_new * d_new
+
+        n = len(self.values)
+        if n < self.length:
+            return None, None
+        m_d = self.sum_d / n
+        var = self.sum_d2 / n - m_d * m_d
+        return self.ref + m_d, math.sqrt(max(var, 0.0))
+
+
+def _f_levels(
+    spread_close: float,
+    ma: float | None,
+    sa: float | None,
+    mb: float | None,
+    sb: float | None,
+    mc: float | None,
+    sc: float | None,
+    mult1: float,
+    mult2: float,
+    mult3: float,
+    show: bool,
+) -> tuple[bool, int, int]:
+    act = show and (sa is not None or sb is not None or sc is not None)
+    u = 0
+    d = 0
+    if act:
+        if mc is not None and sc is not None and spread_close >= mc + mult3 * sc:
+            u = 3
+        elif mb is not None and sb is not None and spread_close >= mb + mult2 * sb:
+            u = 2
+        elif ma is not None and sa is not None and spread_close >= ma + mult1 * sa:
+            u = 1
+
+        if mc is not None and sc is not None and spread_close <= mc - mult3 * sc:
+            d = 3
+        elif mb is not None and sb is not None and spread_close <= mb - mult2 * sb:
+            d = 2
+        elif ma is not None and sa is not None and spread_close <= ma - mult1 * sa:
+            d = 1
+    return act, u, d
+
+
+def _tf_label(tf_sec: int) -> str:
+    if tf_sec % 86400 == 0:
+        return f"{tf_sec // 86400}D"
+    if tf_sec % 3600 == 0:
+        return f"{tf_sec // 3600}H"
+    return f"{tf_sec // 60}m"
+
+
+def compute_single_snapshot(
+    bars: list[Bar],
+    cfg: SpreadConfig,
+    max_output_bars: int = 800,
+) -> dict[str, Any]:
+    """Snapshot for a single ticker OHLC chart (no spread math or MTF overlays)."""
+    ordered = sorted(bars, key=lambda b: b.time)
+    if len(ordered) > max_output_bars:
+        ordered = ordered[-max_output_bars:]
+
+    candles_out = [
+        {
+            "time": b.time,
+            "open": round(b.open, 5),
+            "high": round(max(b.high, b.open, b.close), 5),
+            "low": round(min(b.low, b.open, b.close), 5),
+            "close": round(b.close, 5),
+        }
+        for b in ordered
+    ]
+    last_candle = candles_out[-1] if candles_out else None
+    return {
+        "candles": candles_out,
+        "bbMain": {"u1": [], "l1": [], "u2": [], "l2": [], "u3": [], "l3": [], "mid": []},
+        "htfBasis": {"tf1": [], "tf2": [], "tf3": []},
+        "htfCandles": [],
+        "bgSignals": [],
+        "table": None,
+        "lastPrice": last_candle["close"] if last_candle else None,
+        "lastBarLow": last_candle["low"] if last_candle else None,
+        "lastBarHigh": last_candle["high"] if last_candle else None,
+        "transitions": [],
+    }
+
+
+def compute_spread_snapshot(
+    bars1: list[Bar],
+    bars2: list[Bar],
+    cfg: SpreadConfig,
+    max_output_bars: int = 800,
+) -> dict[str, Any]:
+    """Exact 1-to-1 Python port of spread_mtf.md."""
+    aligned = align_pair_bars(bars1, bars2)
+    if not aligned:
+        return {
+            "candles": [],
+            "bbMain": {"u1": [], "l1": [], "u2": [], "l2": [], "u3": [], "l3": [], "mid": []},
+            "htfBasis": {"tf1": [], "tf2": [], "tf3": []},
+            "htfCandles": [],
+            "bgSignals": [],
+            "table": None,
+            "lastPrice": None,
+            "lastBarLow": None,
+            "lastBarHigh": None,
+            "transitions": [],
+        }
+
+    st11 = _TfStatsState(cfg.tf1_sec, cfg.len1)
+    st12 = _TfStatsState(cfg.tf1_sec, cfg.len2)
+    st13 = _TfStatsState(cfg.tf1_sec, cfg.len3)
+
+    st21 = _TfStatsState(cfg.tf2_sec, cfg.len1)
+    st22 = _TfStatsState(cfg.tf2_sec, cfg.len2)
+    st23 = _TfStatsState(cfg.tf2_sec, cfg.len3)
+
+    st31 = _TfStatsState(cfg.tf3_sec, cfg.len1)
+    st32 = _TfStatsState(cfg.tf3_sec, cfg.len2)
+    st33 = _TfStatsState(cfg.tf3_sec, cfg.len3)
+
+    main_w1 = _RollingWindow(cfg.len1)
+    main_w2 = _RollingWindow(cfg.len2)
+    main_w3 = _RollingWindow(cfg.len3)
+
+    htf_buckets: dict[tuple[int, int], dict[str, Any]] = {}
+
+    candles_out: list[dict[str, Any]] = []
+    bb_u1: list[dict[str, Any]] = []
+    bb_l1: list[dict[str, Any]] = []
+    bb_u2: list[dict[str, Any]] = []
+    bb_l2: list[dict[str, Any]] = []
+    bb_u3: list[dict[str, Any]] = []
+    bb_l3: list[dict[str, Any]] = []
+    bb_mid: list[dict[str, Any]] = []
+
+    htf_b1: list[dict[str, Any]] = []
+    htf_b2: list[dict[str, Any]] = []
+    htf_b3: list[dict[str, Any]] = []
+    bg_signals: list[dict[str, Any]] = []
+
+    prev_close: float | None = None
+    prev_all_up = 0
+    prev_all_dn = 0
+    last_transitions: list[dict[str, Any]] = []
+    last_table: dict[str, Any] | None = None
+    last_candle: dict[str, Any] | None = None
+
+    htf_specs = [
+        (3, cfg.tf3_sec, cfg.show3),
+        (2, cfg.tf2_sec, cfg.show2),
+        (1, cfg.tf1_sec, cfg.show1),
+    ]
+
+    for idx, (ts, b1, b2) in enumerate(aligned):
+        if cfg.spread_type == "Divide":
+            o2 = b2.open if b2.open != 0 else 1e-9
+            h2 = b2.high if b2.high != 0 else 1e-9
+            l2 = b2.low if b2.low != 0 else 1e-9
+            c2 = b2.close if b2.close != 0 else 1e-9
+            s_open = (b1.open / o2) * cfg.multiplier
+            s_high = (b1.high / h2) * cfg.multiplier
+            s_low = (b1.low / l2) * cfg.multiplier
+            s_close = (b1.close / c2) * cfg.multiplier
+        else:
+            s_open = (b1.open - b2.open) * cfg.multiplier
+            s_high = (b1.high - b2.high) * cfg.multiplier
+            s_low = (b1.low - b2.low) * cfg.multiplier
+            s_close = (b1.close - b2.close) * cfg.multiplier
+
+        # Ensure candle OHLC consistency
+        s_high = max(s_high, s_open, s_close)
+        s_low = min(s_low, s_open, s_close)
+
+        m11, s11 = st11.step(idx, ts, s_close, prev_close, cfg.show1, cfg.base_tf_sec)
+        m12, s12 = st12.step(idx, ts, s_close, prev_close, cfg.show1, cfg.base_tf_sec)
+        m13, s13 = st13.step(idx, ts, s_close, prev_close, cfg.show1, cfg.base_tf_sec)
+
+        m21, s21 = st21.step(idx, ts, s_close, prev_close, cfg.show2, cfg.base_tf_sec)
+        m22, s22 = st22.step(idx, ts, s_close, prev_close, cfg.show2, cfg.base_tf_sec)
+        m23, s23 = st23.step(idx, ts, s_close, prev_close, cfg.show2, cfg.base_tf_sec)
+
+        m31, s31 = st31.step(idx, ts, s_close, prev_close, cfg.show3, cfg.base_tf_sec)
+        m32, s32 = st32.step(idx, ts, s_close, prev_close, cfg.show3, cfg.base_tf_sec)
+        m33, s33 = st33.step(idx, ts, s_close, prev_close, cfg.show3, cfg.base_tf_sec)
+
+        a1, lu1, ld1 = _f_levels(s_close, m11, s11, m12, s12, m13, s13, cfg.mult1, cfg.mult2, cfg.mult3, cfg.show1)
+        a2, lu2, ld2 = _f_levels(s_close, m21, s21, m22, s22, m23, s23, cfg.mult1, cfg.mult2, cfg.mult3, cfg.show2)
+        a3, lu3, ld3 = _f_levels(s_close, m31, s31, m32, s32, m33, s33, cfg.mult1, cfg.mult2, cfg.mult3, cfg.show3)
+
+        z1 = (s_close - m11) / s11 if (a1 and m11 is not None and s11 and s11 > 0) else None
+        z2 = (s_close - m21) / s21 if (a2 and m21 is not None and s21 and s21 > 0) else None
+        z3 = (s_close - m31) / s31 if (a3 and m31 is not None and s31 and s31 > 0) else None
+
+        act_cnt = (1 if a1 else 0) + (1 if a2 else 0) + (1 if a3 else 0)
+        all_up = min(lu1 if a1 else 3, lu2 if a2 else 3, lu3 if a3 else 3) if act_cnt > 0 else 0
+        all_dn = min(ld1 if a1 else 3, ld2 if a2 else 3, ld3 if a3 else 3) if act_cnt > 0 else 0
+
+        # Alert condition transitions (lines 215-220)
+        bar_transitions: list[dict[str, Any]] = []
+        for lvl in (1, 2, 3):
+            if all_up >= lvl and prev_all_up < lvl:
+                bar_transitions.append({"direction": "up", "level": lvl})
+            if all_dn >= lvl and prev_all_dn < lvl:
+                bar_transitions.append({"direction": "down", "level": lvl})
+        if idx == len(aligned) - 1:
+            last_transitions = bar_transitions
+
+        prev_all_up = all_up
+        prev_all_dn = all_dn
+        prev_close = s_close
+
+        # HTF candle aggregation (lines 141-177)
+        for tf_idx, tf_sec, tf_show in htf_specs:
+            if tf_show and tf_sec > cfg.base_tf_sec:
+                t_start = moscow_bucket_start(ts, tf_sec)
+                t_end = t_start + tf_sec - cfg.base_tf_sec
+                b_key = (tf_idx, t_start)
+                existing = htf_buckets.get(b_key)
+                if existing is None:
+                    htf_buckets[b_key] = {
+                        "tfIndex": tf_idx,
+                        "tStart": t_start,
+                        "tEnd": max(t_start, t_end),
+                        "open": round(s_open, 5),
+                        "high": round(s_high, 5),
+                        "low": round(s_low, 5),
+                        "close": round(s_close, 5),
+                        "isUp": s_close >= s_open,
+                    }
+                else:
+                    existing["high"] = round(max(existing["high"], s_high), 5)
+                    existing["low"] = round(min(existing["low"], s_low), 5)
+                    existing["close"] = round(s_close, 5)
+                    existing["isUp"] = existing["close"] >= existing["open"]
+
+        m_a, s_a = main_w1.push_and_stats(s_close)
+        m_b, s_b = main_w2.push_and_stats(s_close)
+        m_c, s_c = main_w3.push_and_stats(s_close)
+
+        candle_item = {
+            "time": ts,
+            "open": round(s_open, 5),
+            "high": round(s_high, 5),
+            "low": round(s_low, 5),
+            "close": round(s_close, 5),
+        }
+        candles_out.append(candle_item)
+        last_candle = candle_item
+
+        if cfg.show_main and cfg.line1 and m_a is not None and s_a is not None:
+            bb_u1.append({"time": ts, "value": round(m_a + cfg.mult1 * s_a, 5)})
+            bb_l1.append({"time": ts, "value": round(m_a - cfg.mult1 * s_a, 5)})
+        if cfg.show_main and cfg.line2 and m_b is not None and s_b is not None:
+            bb_u2.append({"time": ts, "value": round(m_b + cfg.mult2 * s_b, 5)})
+            bb_l2.append({"time": ts, "value": round(m_b - cfg.mult2 * s_b, 5)})
+        if cfg.show_main and cfg.line3 and m_c is not None and s_c is not None:
+            bb_u3.append({"time": ts, "value": round(m_c + cfg.mult3 * s_c, 5)})
+            bb_l3.append({"time": ts, "value": round(m_c - cfg.mult3 * s_c, 5)})
+        if cfg.show_main and cfg.show_mid and m_a is not None:
+            bb_mid.append({"time": ts, "value": round(m_a, 5)})
+
+        if cfg.bb_t1 and cfg.show_mid and m11 is not None:
+            htf_b1.append({"time": ts, "value": round(m11, 5)})
+        if cfg.bb_t2 and cfg.show_mid and m21 is not None:
+            htf_b2.append({"time": ts, "value": round(m21, 5)})
+        if cfg.bb_t3 and cfg.show_mid and m31 is not None:
+            htf_b3.append({"time": ts, "value": round(m31, 5)})
+
+        if cfg.use_bg and (all_up > 0 or all_dn > 0):
+            lvl = all_up if all_up > 0 else all_dn
+            opacity_pct = cfg.op3 if lvl >= 3 else (cfg.op2 if lvl == 2 else cfg.op1)
+            if opacity_pct > 0:
+                bg_signals.append(
+                    {
+                        "time": ts,
+                        "direction": "up" if all_up > 0 else "down",
+                        "level": lvl,
+                        "opacity": round(opacity_pct / 100.0, 2),
+                    }
+                )
+
+        if idx == len(aligned) - 1:
+            last_table = {
+                "rows": [
+                    {"tf": _tf_label(cfg.tf1_sec), "show": cfg.show1, "active": a1, "up": lu1, "down": ld1, "z": round(z1, 2) if z1 is not None else None},
+                    {"tf": _tf_label(cfg.tf2_sec), "show": cfg.show2, "active": a2, "up": lu2, "down": ld2, "z": round(z2, 2) if z2 is not None else None},
+                    {"tf": _tf_label(cfg.tf3_sec), "show": cfg.show3, "active": a3, "up": lu3, "down": ld3, "z": round(z3, 2) if z3 is not None else None},
+                ],
+                "allUp": all_up,
+                "allDn": all_dn,
+                "spreadType": cfg.spread_type,
+                "instrument1": cfg.instrument1,
+                "instrument2": cfg.instrument2,
+            }
+
+    if len(candles_out) > max_output_bars:
+        min_ts = candles_out[-max_output_bars]["time"]
+        candles_out = candles_out[-max_output_bars:]
+        bb_u1 = [p for p in bb_u1 if p["time"] >= min_ts]
+        bb_l1 = [p for p in bb_l1 if p["time"] >= min_ts]
+        bb_u2 = [p for p in bb_u2 if p["time"] >= min_ts]
+        bb_l2 = [p for p in bb_l2 if p["time"] >= min_ts]
+        bb_u3 = [p for p in bb_u3 if p["time"] >= min_ts]
+        bb_l3 = [p for p in bb_l3 if p["time"] >= min_ts]
+        bb_mid = [p for p in bb_mid if p["time"] >= min_ts]
+        htf_b1 = [p for p in htf_b1 if p["time"] >= min_ts]
+        htf_b2 = [p for p in htf_b2 if p["time"] >= min_ts]
+        htf_b3 = [p for p in htf_b3 if p["time"] >= min_ts]
+        bg_signals = [p for p in bg_signals if p["time"] >= min_ts]
+        htf_list = [b for b in htf_buckets.values() if b["tEnd"] >= min_ts]
+    else:
+        htf_list = list(htf_buckets.values())
+
+    # Sort TF3 -> TF2 -> TF1 just like Pine f_htf draw order
+    htf_list.sort(key=lambda b: (-b["tfIndex"], b["tStart"]))
+
+    return {
+        "candles": candles_out,
+        "bbMain": {
+            "u1": bb_u1,
+            "l1": bb_l1,
+            "u2": bb_u2,
+            "l2": bb_l2,
+            "u3": bb_u3,
+            "l3": bb_l3,
+            "mid": bb_mid,
+        },
+        "htfBasis": {
+            "tf1": htf_b1,
+            "tf2": htf_b2,
+            "tf3": htf_b3,
+        },
+        "htfCandles": htf_list,
+        "bgSignals": bg_signals,
+        "table": last_table,
+        "lastPrice": last_candle["close"] if last_candle else None,
+        "lastBarLow": last_candle["low"] if last_candle else None,
+        "lastBarHigh": last_candle["high"] if last_candle else None,
+        "transitions": last_transitions,
+    }
+
+
+def extract_pane_tick(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Return compact (~1 KB) latest-bar payload for incremental WebSocket updates."""
+    candles = snapshot.get("candles") or []
+    last_candle = candles[-1] if candles else None
+    last_ts = last_candle["time"] if last_candle else None
+
+    bb_main: dict[str, Any] = {}
+    for k, pts in (snapshot.get("bbMain") or {}).items():
+        if pts and (last_ts is None or pts[-1]["time"] == last_ts):
+            bb_main[k] = pts[-1]
+
+    htf_basis: dict[str, Any] = {}
+    for k, pts in (snapshot.get("htfBasis") or {}).items():
+        if pts and (last_ts is None or pts[-1]["time"] == last_ts):
+            htf_basis[k] = pts[-1]
+
+    latest_htf: dict[int, dict[str, Any]] = {}
+    for hc in snapshot.get("htfCandles") or []:
+        idx = int(hc["tfIndex"])
+        prev = latest_htf.get(idx)
+        if prev is None or hc["tStart"] >= prev["tStart"]:
+            latest_htf[idx] = hc
+
+    bg_signals = snapshot.get("bgSignals") or []
+    last_bg = bg_signals[-1] if (bg_signals and last_ts is not None and bg_signals[-1]["time"] == last_ts) else None
+
+    return {
+        "candle": last_candle,
+        "bbMain": bb_main,
+        "htfBasis": htf_basis,
+        "htfCandles": list(latest_htf.values()),
+        "bgSignal": last_bg,
+        "table": snapshot.get("table"),
+        "lastPrice": snapshot.get("lastPrice"),
+    }

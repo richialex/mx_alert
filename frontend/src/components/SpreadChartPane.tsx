@@ -1,0 +1,1363 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  CandlestickData,
+  ColorType,
+  createChart,
+  IChartApi,
+  IPriceLine,
+  ISeriesApi,
+  LineData,
+  LineStyle,
+  Time,
+} from 'lightweight-charts';
+import {
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  Bell,
+  Magnet,
+  Minus,
+  MousePointer2,
+  Settings,
+  Square,
+  Trash2,
+  TrendingUp,
+  Type,
+  X,
+} from 'lucide-react';
+import {
+  AlertInfo,
+  DrawingData,
+  DrawingInfo,
+  DrawingKind,
+  DrawingTool,
+  OhlcPoint,
+  PaneInfo,
+  SpreadConfig,
+  SpreadSnapshot,
+  ThemeMode,
+} from '../types';
+import { DrawingsPrimitive } from '../primitives/DrawingsPrimitive';
+import { HtfCandlesPrimitive } from '../primitives/HtfCandlesPrimitive';
+import { SignalBgPrimitive } from '../primitives/SignalBgPrimitive';
+import { DrawingStyleModal } from './DrawingStyleModal';
+
+interface Props {
+  pane: PaneInfo;
+  snapshot?: SpreadSnapshot;
+  alerts: AlertInfo[];
+  drawings: DrawingInfo[];
+  theme: ThemeMode;
+  onOpenSettings: (pane: PaneInfo) => void;
+  onDeletePane: (paneId: string) => void;
+  onChangeTf: (paneId: string, baseTfSec: number) => void;
+  onCreateAlert: (paneId: string, price: number) => void;
+  onUpdateAlert: (alertId: string, price: number) => void;
+  onDeleteAlert: (alertId: string) => void;
+  onCreateDrawing: (paneId: string, kind: DrawingKind, data: DrawingData) => void;
+  onUpdateDrawing: (drawingId: string, data: DrawingData) => void;
+  onDeleteDrawing: (drawingId: string) => void;
+  onClearDrawings: (paneId: string) => void;
+}
+
+interface RulerState {
+  startX: number;
+  startY: number;
+  currX: number;
+  currY: number;
+  startPrice: number;
+  currPrice: number;
+  startLogical: number | null;
+  currLogical: number | null;
+}
+
+interface PendingTextState {
+  x: number;
+  y: number;
+  t1: number;
+  p1: number;
+  value: string;
+}
+
+type ContextMenuState =
+  | {
+      x: number;
+      y: number;
+      target: 'alert';
+      alert: AlertInfo;
+      editingPrice: string | null;
+    }
+  | {
+      x: number;
+      y: number;
+      target: 'drawing';
+      drawing: DrawingInfo;
+    };
+
+const KIND_LABELS: Record<DrawingKind, string> = {
+  hline: 'Уровень',
+  ray: 'Луч',
+  trendline: 'Линия тренда',
+  rect: 'Область',
+  text: 'Текст',
+  marker_up: 'Значок ▲',
+  marker_down: 'Значок ▼',
+};
+
+const TF_BUTTONS = [
+  { label: '1m', sec: 60 },
+  { label: '5m', sec: 300 },
+  { label: '15m', sec: 900 },
+  { label: '30m', sec: 1800 },
+  { label: '1H', sec: 3600 },
+  { label: '4H', sec: 14400 },
+  { label: '1D', sec: 86400 },
+];
+
+const DRAWING_TOOLS: Array<{ id: DrawingTool; label: string; icon: React.ReactNode }> = [
+  { id: 'cursor', label: 'Курсор', icon: <MousePointer2 size={13} /> },
+  { id: 'hline', label: 'Горизонтальный уровень', icon: <Minus size={13} /> },
+  { id: 'ray', label: 'Горизонтальный луч', icon: <ArrowRight size={13} /> },
+  { id: 'trendline', label: 'Линия тренда', icon: <TrendingUp size={13} /> },
+  { id: 'rect', label: 'Область (прямоугольник)', icon: <Square size={13} /> },
+  { id: 'text', label: 'Текст', icon: <Type size={13} /> },
+  { id: 'marker_up', label: 'Значок вверх ▲', icon: <ArrowUp size={13} /> },
+  { id: 'marker_down', label: 'Значок вниз ▼', icon: <ArrowDown size={13} /> },
+];
+
+function formatLevel(
+  show: boolean,
+  active: boolean,
+  up: number,
+  down: number,
+  isLight: boolean,
+): { text: string; color: string } {
+  if (!show) return { text: 'выкл', color: '#6b7280' };
+  if (!active) return { text: 'н/д', color: '#6b7280' };
+  if (up > 0) return { text: `▲ ур.${up}`, color: '#ef4444' };
+  if (down > 0) return { text: `▼ ур.${down}`, color: '#16a34a' };
+  return { text: '• норма', color: isLight ? '#1f2937' : '#e5e7eb' };
+}
+
+function formatZ(z: number | null): string {
+  if (z === null || Number.isNaN(z)) return '';
+  const sign = z >= 0 ? '+' : '';
+  return `${sign}${z.toFixed(2)}σ`;
+}
+
+function findNearestCandle(candles: OhlcPoint[], targetTs: number): OhlcPoint | null {
+  if (candles.length === 0) return null;
+  let lo = 0;
+  let hi = candles.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (candles[mid].time < targetTs) lo = mid + 1;
+    else hi = mid;
+  }
+  const cand = candles[lo];
+  if (lo > 0) {
+    const prev = candles[lo - 1];
+    if (Math.abs(prev.time - targetTs) < Math.abs(cand.time - targetTs)) {
+      return prev;
+    }
+  }
+  return cand;
+}
+
+export const SpreadChartPane: React.FC<Props> = ({
+  pane,
+  snapshot,
+  alerts,
+  drawings,
+  theme,
+  onOpenSettings,
+  onDeletePane,
+  onChangeTf,
+  onCreateAlert,
+  onUpdateAlert,
+  onDeleteAlert,
+  onCreateDrawing,
+  onUpdateDrawing,
+  onDeleteDrawing,
+  onClearDrawings,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const bbRefs = useRef<Record<string, ISeriesApi<'Line'>>>({});
+  const htfBasisRefs = useRef<Record<string, ISeriesApi<'Line'>>>({});
+  const htfPrimitiveRef = useRef<HtfCandlesPrimitive | null>(null);
+  const bgPrimitiveRef = useRef<SignalBgPrimitive | null>(null);
+  const drawingsPrimitiveRef = useRef<DrawingsPrimitive | null>(null);
+  const priceLinesRef = useRef<Map<string, IPriceLine>>(new Map());
+  const alertsRef = useRef<AlertInfo[]>(alerts);
+  const drawingsRef = useRef<DrawingInfo[]>(drawings);
+  const candlesRef = useRef<OhlcPoint[]>([]);
+  const hasFittedRef = useRef<boolean>(false);
+  const lastRenderedRef = useRef<{ sig: string; count: number; lastTime: number } | null>(null);
+
+  const [showAlertList, setShowAlertList] = useState(false);
+  const [ruler, setRuler] = useState<RulerState | null>(null);
+  const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
+  const [magnetEnabled, setMagnetEnabled] = useState(false);
+  const [pendingText, setPendingText] = useState<PendingTextState | null>(null);
+  const [hoverCursor, setHoverCursor] = useState<'default' | 'crosshair' | 'move' | 'ns-resize'>('default');
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [stylingDrawing, setStylingDrawing] = useState<DrawingInfo | null>(null);
+
+  const activeToolRef = useRef<DrawingTool>(activeTool);
+  const magnetRef = useRef<boolean>(magnetEnabled);
+  const pendingAnchorRef = useRef<{ t1: number; p1: number } | null>(null);
+  const cbRef = useRef({
+    onCreateAlert,
+    onUpdateAlert,
+    onDeleteAlert,
+    onCreateDrawing,
+    onUpdateDrawing,
+    onDeleteDrawing,
+  });
+  cbRef.current = {
+    onCreateAlert,
+    onUpdateAlert,
+    onDeleteAlert,
+    onCreateDrawing,
+    onUpdateDrawing,
+    onDeleteDrawing,
+  };
+  alertsRef.current = alerts;
+  drawingsRef.current = drawings;
+  activeToolRef.current = activeTool;
+  magnetRef.current = magnetEnabled;
+
+  const cfg: SpreadConfig = pane.config;
+  const isSingle = cfg.mode === 'single';
+  const isLight = theme === 'light';
+
+  // Clear preview if tool is switched back to cursor
+  useEffect(() => {
+    if (activeTool === 'cursor') {
+      pendingAnchorRef.current = null;
+      drawingsPrimitiveRef.current?.setPreview(null);
+    }
+  }, [activeTool]);
+
+  // Escape cancels active drawing or context menu
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        pendingAnchorRef.current = null;
+        drawingsPrimitiveRef.current?.setPreview(null);
+        setPendingText(null);
+        setContextMenu(null);
+        setActiveTool('cursor');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Dismiss context menu on outside click
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest('.chart-context-menu')) return;
+      setContextMenu(null);
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    return () => window.removeEventListener('mousedown', onMouseDown);
+  }, [contextMenu]);
+
+  // Initialize Lightweight Charts instance once per pane
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const chart = createChart(el, {
+      layout: {
+        background: { type: ColorType.Solid, color: '#0f141e' },
+        textColor: '#9ca3af',
+        fontSize: 11,
+      },
+      grid: {
+        vertLines: { color: '#1b2230' },
+        horzLines: { color: '#1b2230' },
+      },
+      crosshair: {
+        mode: 0,
+      },
+      rightPriceScale: {
+        borderColor: '#242d3d',
+        scaleMargins: { top: 0.1, bottom: 0.1 },
+      },
+      timeScale: {
+        borderColor: '#242d3d',
+        timeVisible: true,
+        secondsVisible: false,
+      },
+      localization: {
+        locale: 'ru-RU',
+      },
+    });
+
+    const candleSeries = chart.addCandlestickSeries({
+      upColor: '#22c55e',
+      downColor: '#ef4444',
+      borderUpColor: '#9ca3af',
+      borderDownColor: '#9ca3af',
+      wickUpColor: '#9ca3af',
+      wickDownColor: '#9ca3af',
+      priceFormat: { type: 'price', precision: 3, minMove: 0.001 },
+    });
+
+    const bgPrimitive = new SignalBgPrimitive();
+    const htfPrimitive = new HtfCandlesPrimitive();
+    const drawingsPrimitive = new DrawingsPrimitive();
+    candleSeries.attachPrimitive(bgPrimitive);
+    candleSeries.attachPrimitive(htfPrimitive);
+    candleSeries.attachPrimitive(drawingsPrimitive);
+
+    const makeLine = (color: string, width: 1 | 2 | 3 | 4 = 1, style: LineStyle = LineStyle.Solid) =>
+      chart.addLineSeries({
+        color,
+        lineWidth: width,
+        lineStyle: style,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      });
+
+    bbRefs.current = {
+      u1: makeLine('#14b8a6', 1),
+      l1: makeLine('#14b8a6', 1),
+      u2: makeLine('#14b8a6', 1),
+      l2: makeLine('#14b8a6', 1),
+      u3: makeLine('#14b8a6', 1),
+      l3: makeLine('#14b8a6', 1),
+      mid: makeLine('#6b7280', 2),
+    };
+
+    htfBasisRefs.current = {
+      tf1: makeLine('#9ca3af', 2, LineStyle.Dotted),
+      tf2: makeLine('#3b82f6', 2, LineStyle.Dotted),
+      tf3: makeLine('#f97316', 2, LineStyle.Dotted),
+    };
+
+    chartRef.current = chart;
+    candleSeriesRef.current = candleSeries;
+    bgPrimitiveRef.current = bgPrimitive;
+    htfPrimitiveRef.current = htfPrimitive;
+    drawingsPrimitiveRef.current = drawingsPrimitive;
+
+    const resizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const { width, height } = entry.contentRect;
+        if (width > 0 && height > 0) {
+          chart.applyOptions({ width: Math.floor(width), height: Math.floor(height) });
+        }
+      }
+    });
+    resizeObserver.observe(el);
+
+    const snapToOhlc = (y: number, rawTime: number | null, rawPrice: number): { time: number | null; price: number } => {
+      if (!magnetRef.current || rawTime === null) {
+        return { time: rawTime, price: rawPrice };
+      }
+      const candles = candlesRef.current;
+      const candle = findNearestCandle(candles, rawTime);
+      if (!candle) {
+        return { time: rawTime, price: rawPrice };
+      }
+      const candidates = [candle.open, candle.high, candle.low, candle.close];
+      let bestPrice = rawPrice;
+      let bestDist = 60; // max snap distance in pixels
+      for (const p of candidates) {
+        const py = candleSeries.priceToCoordinate(p);
+        if (py === null) continue;
+        const dist = Math.abs(py - y);
+        if (dist <= bestDist) {
+          bestDist = dist;
+          bestPrice = p;
+        }
+      }
+      if (bestDist <= 60) {
+        return { time: candle.time, price: Number(bestPrice.toFixed(4)) };
+      }
+      return { time: rawTime, price: rawPrice };
+    };
+
+    const getChartCoords = (clientX: number, clientY: number, applyMagnet: boolean) => {
+      const series = candleSeriesRef.current;
+      const dp = drawingsPrimitiveRef.current;
+      if (!series || !dp) return null;
+      const rect = el.getBoundingClientRect();
+      const x = Math.max(0, Math.min(rect.width, clientX - rect.left));
+      const y = Math.max(0, Math.min(rect.height, clientY - rect.top));
+      const rawPrice = series.coordinateToPrice(y);
+      const rawTime = dp.xToTime(x);
+      if (rawPrice === null || !Number.isFinite(rawPrice)) return null;
+      const roundedPrice = Number(rawPrice.toFixed(4));
+      if (applyMagnet) {
+        const snapped = snapToOhlc(y, rawTime, roundedPrice);
+        return { x, y, price: snapped.price, time: snapped.time };
+      }
+      return { x, y, price: roundedPrice, time: rawTime };
+    };
+
+    const handleDblClick = (e: MouseEvent) => {
+      if (activeToolRef.current !== 'cursor') return;
+      // Double-click alerts intentionally DO NOT use magnet
+      const coords = getChartCoords(e.clientX, e.clientY, false);
+      if (!coords) return;
+      cbRef.current.onCreateAlert(pane.id, coords.price);
+    };
+
+    const handleClick = (e: MouseEvent) => {
+      if (e.button !== 0) return;
+      const tool = activeToolRef.current;
+      if (tool === 'cursor') return;
+
+      const coords = getChartCoords(e.clientX, e.clientY, true);
+      if (!coords) return;
+
+      if (tool === 'hline') {
+        cbRef.current.onCreateDrawing(pane.id, 'hline', {
+          t1: coords.time ?? Math.floor(Date.now() / 1000),
+          p1: coords.price,
+        });
+        setActiveTool('cursor');
+        return;
+      }
+
+      if (coords.time === null) return;
+
+      if (tool === 'ray') {
+        // Strictly horizontal ray starting at click (t1, p1)
+        cbRef.current.onCreateDrawing(pane.id, 'ray', {
+          t1: coords.time,
+          p1: coords.price,
+        });
+        setActiveTool('cursor');
+        return;
+      }
+
+      if (tool === 'marker_up' || tool === 'marker_down') {
+        cbRef.current.onCreateDrawing(pane.id, tool, { t1: coords.time, p1: coords.price });
+        setActiveTool('cursor');
+        return;
+      }
+
+      if (tool === 'text') {
+        setPendingText({
+          x: coords.x,
+          y: coords.y,
+          t1: coords.time,
+          p1: coords.price,
+          value: '',
+        });
+        return;
+      }
+
+      // Two-click tools: trendline, rect
+      if (!pendingAnchorRef.current) {
+        pendingAnchorRef.current = { t1: coords.time, p1: coords.price };
+        drawingsPrimitiveRef.current?.setPreview({
+          kind: tool,
+          data: { t1: coords.time, p1: coords.price, t2: coords.time, p2: coords.price },
+        });
+      } else {
+        const anchor = pendingAnchorRef.current;
+        pendingAnchorRef.current = null;
+        drawingsPrimitiveRef.current?.setPreview(null);
+        cbRef.current.onCreateDrawing(pane.id, tool, {
+          t1: anchor.t1,
+          p1: anchor.p1,
+          t2: coords.time,
+          p2: coords.price,
+        });
+        setActiveTool('cursor');
+      }
+    };
+
+    const handleMouseMoveHoverAndPreview = (e: MouseEvent) => {
+      const tool = activeToolRef.current;
+      const anchor = pendingAnchorRef.current;
+      if (anchor && (tool === 'trendline' || tool === 'rect')) {
+        const coords = getChartCoords(e.clientX, e.clientY, true);
+        if (coords && coords.time !== null) {
+          drawingsPrimitiveRef.current?.setPreview({
+            kind: tool,
+            data: {
+              t1: anchor.t1,
+              p1: anchor.p1,
+              t2: coords.time,
+              p2: coords.price,
+            },
+          });
+        }
+        return;
+      }
+
+      if (tool !== 'cursor') {
+        setHoverCursor('crosshair');
+        return;
+      }
+
+      // Hover cursor affordance for alerts & drawings
+      const rect = el.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      for (const a of alertsRef.current) {
+        const lineY = candleSeries.priceToCoordinate(a.price);
+        if (lineY !== null && Math.abs(lineY - y) <= 8) {
+          setHoverCursor('ns-resize');
+          return;
+        }
+      }
+      const hit = drawingsPrimitiveRef.current?.hitTestDetailed(x, y, 10);
+      if (hit) {
+        setHoverCursor(hit.kind === 'hline' ? 'ns-resize' : 'move');
+        return;
+      }
+      setHoverCursor('default');
+    };
+
+    const handleContextMenu = (e: MouseEvent) => {
+      const series = candleSeriesRef.current;
+      const rect = el.getBoundingClientRect();
+      const clickX = e.clientX - rect.left;
+      const clickY = e.clientY - rect.top;
+
+      // Cancel in-progress drawing on right click
+      if (pendingAnchorRef.current || activeToolRef.current !== 'cursor') {
+        e.preventDefault();
+        pendingAnchorRef.current = null;
+        drawingsPrimitiveRef.current?.setPreview(null);
+        setPendingText(null);
+        setActiveTool('cursor');
+        return;
+      }
+
+      // 1. Check alerts near clickY -> open context menu
+      const activeAlerts = alertsRef.current;
+      if (series && activeAlerts.length > 0) {
+        let closest: AlertInfo | null = null;
+        let bestDist = 14;
+        for (const a of activeAlerts) {
+          const lineY = series.priceToCoordinate(a.price);
+          if (lineY === null) continue;
+          const dist = Math.abs(lineY - clickY);
+          if (dist <= bestDist) {
+            bestDist = dist;
+            closest = a;
+          }
+        }
+        if (closest) {
+          e.preventDefault();
+          setContextMenu({
+            x: Math.max(6, Math.min(rect.width - 190, clickX)),
+            y: Math.max(6, Math.min(rect.height - 105, clickY)),
+            target: 'alert',
+            alert: closest,
+            editingPrice: null,
+          });
+          return;
+        }
+      }
+
+      // 2. Check drawings near (clickX, clickY) -> open context menu
+      const hitDrawingId = drawingsPrimitiveRef.current?.hitTestDrawing(clickX, clickY, 12);
+      if (hitDrawingId) {
+        const found = drawingsRef.current.find((d) => d.id === hitDrawingId);
+        if (found) {
+          e.preventDefault();
+          setContextMenu({
+            x: Math.max(6, Math.min(rect.width - 190, clickX)),
+            y: Math.max(6, Math.min(rect.height - 105, clickY)),
+            target: 'drawing',
+            drawing: found,
+          });
+        }
+      }
+    };
+
+    let activeMoveCleanup: (() => void) | null = null;
+
+    // Capture-phase mousedown: handles LMB drag of alerts/drawings AND MMB percentage ruler
+    const handleMouseDownCapture = (e: MouseEvent) => {
+      const series = candleSeriesRef.current;
+      const chartInst = chartRef.current;
+      if (!series || !chartInst) return;
+
+      // Left Mouse Button drag for alerts & drawings in cursor mode
+      if (e.button === 0 && activeToolRef.current === 'cursor') {
+        const rect = el.getBoundingClientRect();
+        const startX = e.clientX - rect.left;
+        const startY = e.clientY - rect.top;
+
+        // 1. Check horizontal alerts first (within 8px vertically, NO magnet)
+        let hitAlert: AlertInfo | null = null;
+        let bestAlertDist = 8;
+        for (const a of alertsRef.current) {
+          const lineY = series.priceToCoordinate(a.price);
+          if (lineY === null) continue;
+          const d = Math.abs(lineY - startY);
+          if (d <= bestAlertDist) {
+            bestAlertDist = d;
+            hitAlert = a;
+          }
+        }
+
+        if (hitAlert) {
+          e.preventDefault();
+          e.stopPropagation();
+          chartInst.applyOptions({ handleScroll: { pressedMouseMove: false } });
+          const alertId = hitAlert.id;
+          let latestPrice = hitAlert.price;
+          let moved = false;
+
+          const onMove = (mv: MouseEvent) => {
+            const coords = getChartCoords(mv.clientX, mv.clientY, false);
+            if (!coords) return;
+            moved = true;
+            latestPrice = coords.price;
+            priceLinesRef.current.get(alertId)?.applyOptions({ price: latestPrice });
+          };
+
+          const onStop = () => {
+            chartInst.applyOptions({ handleScroll: { pressedMouseMove: true } });
+            window.removeEventListener('mousemove', onMove);
+            window.removeEventListener('mouseup', onStop);
+            window.removeEventListener('blur', onStop);
+            activeMoveCleanup = null;
+            if (moved) {
+              cbRef.current.onUpdateAlert(alertId, latestPrice);
+            }
+          };
+
+          activeMoveCleanup = onStop;
+          window.addEventListener('mousemove', onMove);
+          window.addEventListener('mouseup', onStop);
+          window.addEventListener('blur', onStop);
+          return;
+        }
+
+        // 2. Check drawings (with magnet if enabled)
+        const hit = drawingsPrimitiveRef.current?.hitTestDetailed(startX, startY, 10);
+        if (hit) {
+          const targetDrawing = drawingsRef.current.find((d) => d.id === hit.id);
+          const startCoords = getChartCoords(e.clientX, e.clientY, false);
+          if (targetDrawing && startCoords) {
+            e.preventDefault();
+            e.stopPropagation();
+            chartInst.applyOptions({ handleScroll: { pressedMouseMove: false } });
+            const orig = { ...targetDrawing.data };
+            let nextData: DrawingData = { ...orig };
+            let moved = false;
+
+            const onMove = (mv: MouseEvent) => {
+              const coords = getChartCoords(mv.clientX, mv.clientY, magnetRef.current);
+              if (!coords) return;
+              moved = true;
+              if (hit.kind === 'hline') {
+                nextData = { ...orig, p1: coords.price };
+              } else if (hit.handle === 'p1') {
+                nextData = {
+                  ...orig,
+                  t1: coords.time ?? orig.t1,
+                  p1: coords.price,
+                };
+              } else if (hit.handle === 'p2') {
+                nextData = {
+                  ...orig,
+                  t2: coords.time ?? orig.t2,
+                  p2: coords.price,
+                };
+              } else {
+                // Dragging entire drawing body
+                if (magnetRef.current && (hit.kind === 'ray' || hit.kind === 'text' || hit.kind === 'marker_up' || hit.kind === 'marker_down')) {
+                  nextData = {
+                    ...orig,
+                    t1: coords.time ?? orig.t1,
+                    p1: coords.price,
+                  };
+                } else {
+                  const dt =
+                    coords.time !== null && startCoords.time !== null ? coords.time - startCoords.time : 0;
+                  const dp = coords.price - startCoords.price;
+                  nextData = {
+                    ...orig,
+                    t1: orig.t1 + dt,
+                    p1: Number((orig.p1 + dp).toFixed(4)),
+                    ...(orig.t2 !== undefined ? { t2: orig.t2 + dt } : {}),
+                    ...(orig.p2 !== undefined ? { p2: Number((orig.p2 + dp).toFixed(4)) } : {}),
+                  };
+                }
+              }
+              drawingsPrimitiveRef.current?.setDragOverride(hit.id, nextData);
+            };
+
+            const onStop = () => {
+              chartInst.applyOptions({ handleScroll: { pressedMouseMove: true } });
+              drawingsPrimitiveRef.current?.setDragOverride(null, null);
+              window.removeEventListener('mousemove', onMove);
+              window.removeEventListener('mouseup', onStop);
+              window.removeEventListener('blur', onStop);
+              activeMoveCleanup = null;
+              if (moved) {
+                cbRef.current.onUpdateDrawing(hit.id, nextData);
+              }
+            };
+
+            activeMoveCleanup = onStop;
+            window.addEventListener('mousemove', onMove);
+            window.addEventListener('mouseup', onStop);
+            window.addEventListener('blur', onStop);
+            return;
+          }
+        }
+      }
+
+      // Middle Mouse Button (scroll wheel press) percentage ruler
+      if (e.button !== 1) return;
+      e.preventDefault();
+
+      const rect = el.getBoundingClientRect();
+      const startX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+      const startY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+      const startPrice = series.coordinateToPrice(startY);
+      if (startPrice === null || !Number.isFinite(startPrice)) return;
+      const startLogical = chartInst.timeScale().coordinateToLogical(startX);
+
+      setRuler({
+        startX,
+        startY,
+        currX: startX,
+        currY: startY,
+        startPrice,
+        currPrice: startPrice,
+        startLogical: startLogical !== null ? Number(startLogical) : null,
+        currLogical: startLogical !== null ? Number(startLogical) : null,
+      });
+
+      const onMove = (mv: MouseEvent) => {
+        const r = el.getBoundingClientRect();
+        const currX = Math.max(0, Math.min(r.width, mv.clientX - r.left));
+        const currY = Math.max(0, Math.min(r.height, mv.clientY - r.top));
+        const currPrice = series.coordinateToPrice(currY);
+        if (currPrice === null || !Number.isFinite(currPrice)) return;
+        const currLogical = chartInst.timeScale().coordinateToLogical(currX);
+        setRuler((prev) =>
+          prev
+            ? {
+                ...prev,
+                currX,
+                currY,
+                currPrice,
+                currLogical: currLogical !== null ? Number(currLogical) : null,
+              }
+            : null,
+        );
+      };
+
+      const onStop = () => {
+        setRuler(null);
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onStop);
+        window.removeEventListener('blur', onStop);
+        activeMoveCleanup = null;
+      };
+
+      activeMoveCleanup = onStop;
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onStop);
+      window.addEventListener('blur', onStop);
+    };
+
+    const handleAuxClick = (e: MouseEvent) => {
+      if (e.button === 1) {
+        e.preventDefault();
+      }
+    };
+
+    el.addEventListener('dblclick', handleDblClick);
+    el.addEventListener('click', handleClick);
+    el.addEventListener('mousemove', handleMouseMoveHoverAndPreview);
+    el.addEventListener('contextmenu', handleContextMenu);
+    el.addEventListener('mousedown', handleMouseDownCapture, true);
+    el.addEventListener('auxclick', handleAuxClick);
+
+    return () => {
+      activeMoveCleanup?.();
+      el.removeEventListener('dblclick', handleDblClick);
+      el.removeEventListener('click', handleClick);
+      el.removeEventListener('mousemove', handleMouseMoveHoverAndPreview);
+      el.removeEventListener('contextmenu', handleContextMenu);
+      el.removeEventListener('mousedown', handleMouseDownCapture, true);
+      el.removeEventListener('auxclick', handleAuxClick);
+      resizeObserver.disconnect();
+      priceLinesRef.current.clear();
+      chart.remove();
+      chartRef.current = null;
+      candleSeriesRef.current = null;
+    };
+  }, [pane.id]);
+
+  // Apply light/dark theme colors to Lightweight Charts
+  useEffect(() => {
+    const chart = chartRef.current;
+    const series = candleSeriesRef.current;
+    if (!chart || !series) return;
+
+    if (isLight) {
+      chart.applyOptions({
+        layout: {
+          background: { type: ColorType.Solid, color: '#ffffff' },
+          textColor: '#475569',
+        },
+        grid: {
+          vertLines: { color: '#eef2f6' },
+          horzLines: { color: '#eef2f6' },
+        },
+        rightPriceScale: { borderColor: '#cbd5e1' },
+        timeScale: { borderColor: '#cbd5e1' },
+      });
+      series.applyOptions({
+        upColor: '#16a34a',
+        downColor: '#dc2626',
+        borderUpColor: '#16a34a',
+        borderDownColor: '#dc2626',
+        wickUpColor: '#64748b',
+        wickDownColor: '#64748b',
+      });
+    } else {
+      chart.applyOptions({
+        layout: {
+          background: { type: ColorType.Solid, color: '#0f141e' },
+          textColor: '#9ca3af',
+        },
+        grid: {
+          vertLines: { color: '#1b2230' },
+          horzLines: { color: '#1b2230' },
+        },
+        rightPriceScale: { borderColor: '#242d3d' },
+        timeScale: { borderColor: '#242d3d' },
+      });
+      series.applyOptions({
+        upColor: '#22c55e',
+        downColor: '#ef4444',
+        borderUpColor: '#9ca3af',
+        borderDownColor: '#9ca3af',
+        wickUpColor: '#9ca3af',
+        wickDownColor: '#9ca3af',
+      });
+    }
+    drawingsPrimitiveRef.current?.setTheme(theme);
+  }, [theme, isLight]);
+
+  // Reset initial viewport fit when pair or base TF changes
+  useEffect(() => {
+    hasFittedRef.current = false;
+    lastRenderedRef.current = null;
+  }, [cfg.mode, cfg.instrument1, cfg.instrument2, cfg.base_tf_sec, cfg.spread_type, cfg.multiplier]);
+
+  // Update series data and colors on snapshot/config update (incremental when possible)
+  useEffect(() => {
+    const series = candleSeriesRef.current;
+    const chart = chartRef.current;
+    if (!series || !chart || !snapshot) return;
+
+    candlesRef.current = snapshot.candles;
+    const showSpreadOverlays = cfg.mode !== 'single';
+    const sig = `${cfg.mode}|${cfg.instrument1}|${cfg.instrument2}|${cfg.base_tf_sec}|${cfg.spread_type}|${cfg.multiplier}|${cfg.len1}|${cfg.len2}|${cfg.len3}|${cfg.mult1}|${cfg.mult2}|${cfg.mult3}|${cfg.tf1_sec}|${cfg.tf2_sec}|${cfg.tf3_sec}|${cfg.show1}|${cfg.show2}|${cfg.show3}|${cfg.line1}|${cfg.line2}|${cfg.line3}|${cfg.show_main}|${cfg.show_mid}|${cfg.bb_t1}|${cfg.bb_t2}|${cfg.bb_t3}`;
+
+    const bb = bbRefs.current;
+    bb.u1?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line1 });
+    bb.l1?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line1 });
+    bb.u2?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line2 });
+    bb.l2?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line2 });
+    bb.u3?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line3 });
+    bb.l3?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line3 });
+    bb.mid?.applyOptions({ visible: showSpreadOverlays && cfg.show_main && cfg.show_mid });
+
+    const hb = htfBasisRefs.current;
+    hb.tf1?.applyOptions({ color: cfg.bcol1, visible: showSpreadOverlays && cfg.bb_t1 && cfg.show_mid });
+    hb.tf2?.applyOptions({ color: cfg.bcol2, visible: showSpreadOverlays && cfg.bb_t2 && cfg.show_mid });
+    hb.tf3?.applyOptions({ color: cfg.bcol3, visible: showSpreadOverlays && cfg.bb_t3 && cfg.show_mid });
+
+    const candles = snapshot.candles;
+    const prev = lastRenderedRef.current;
+    const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
+    const canIncremental =
+      prev !== null &&
+      lastCandle !== null &&
+      prev.sig === sig &&
+      lastCandle.time >= prev.lastTime &&
+      candles.length - prev.count >= 0 &&
+      candles.length - prev.count <= 1;
+
+    if (canIncremental && lastCandle) {
+      series.update({
+        time: lastCandle.time as Time,
+        open: lastCandle.open,
+        high: lastCandle.high,
+        low: lastCandle.low,
+        close: lastCandle.close,
+      });
+
+      if (showSpreadOverlays) {
+        const updateLastLine = (line: ISeriesApi<'Line'> | undefined, pts: Array<{ time: number; value: number }>) => {
+          if (!line || pts.length === 0) return;
+          const pt = pts[pts.length - 1];
+          line.update({ time: pt.time as Time, value: pt.value });
+        };
+        updateLastLine(bb.u1, snapshot.bbMain.u1);
+        updateLastLine(bb.l1, snapshot.bbMain.l1);
+        updateLastLine(bb.u2, snapshot.bbMain.u2);
+        updateLastLine(bb.l2, snapshot.bbMain.l2);
+        updateLastLine(bb.u3, snapshot.bbMain.u3);
+        updateLastLine(bb.l3, snapshot.bbMain.l3);
+        updateLastLine(bb.mid, snapshot.bbMain.mid);
+        updateLastLine(hb.tf1, snapshot.htfBasis.tf1);
+        updateLastLine(hb.tf2, snapshot.htfBasis.tf2);
+        updateLastLine(hb.tf3, snapshot.htfBasis.tf3);
+      }
+      lastRenderedRef.current = { sig, count: candles.length, lastTime: lastCandle.time };
+    } else {
+      const candleData: CandlestickData<Time>[] = candles.map((c) => ({
+        time: c.time as Time,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+      }));
+      series.setData(candleData);
+
+      const toLineData = (pts: Array<{ time: number; value: number }>): LineData<Time>[] =>
+        pts.map((p) => ({ time: p.time as Time, value: p.value }));
+
+      bb.u1?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.u1) : []);
+      bb.l1?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.l1) : []);
+      bb.u2?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.u2) : []);
+      bb.l2?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.l2) : []);
+      bb.u3?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.u3) : []);
+      bb.l3?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.l3) : []);
+      bb.mid?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.mid) : []);
+
+      hb.tf1?.setData(showSpreadOverlays ? toLineData(snapshot.htfBasis.tf1) : []);
+      hb.tf2?.setData(showSpreadOverlays ? toLineData(snapshot.htfBasis.tf2) : []);
+      hb.tf3?.setData(showSpreadOverlays ? toLineData(snapshot.htfBasis.tf3) : []);
+
+      if (lastCandle) {
+        lastRenderedRef.current = { sig, count: candles.length, lastTime: lastCandle.time };
+      }
+      if (!hasFittedRef.current && candleData.length > 0) {
+        const visibleCount = Math.min(140, candleData.length);
+        chart.timeScale().setVisibleLogicalRange({
+          from: candleData.length - visibleCount,
+          to: candleData.length + 5,
+        });
+        hasFittedRef.current = true;
+      }
+    }
+
+    bgPrimitiveRef.current?.setData(showSpreadOverlays ? snapshot.bgSignals : [], cfg);
+    htfPrimitiveRef.current?.setData(showSpreadOverlays ? snapshot.htfCandles : [], cfg);
+    drawingsPrimitiveRef.current?.setContext(candles, cfg.base_tf_sec);
+  }, [snapshot, cfg]);
+
+  // Sync persisted drawings
+  useEffect(() => {
+    drawingsPrimitiveRef.current?.setDrawings(drawings);
+  }, [drawings]);
+
+  // Sync horizontal alert PriceLines (create, update, remove)
+  useEffect(() => {
+    const series = candleSeriesRef.current;
+    if (!series) return;
+
+    const activeIds = new Set(alerts.map((a) => a.id));
+    for (const [id, line] of priceLinesRef.current.entries()) {
+      if (!activeIds.has(id)) {
+        series.removePriceLine(line);
+        priceLinesRef.current.delete(id);
+      }
+    }
+
+    for (const a of alerts) {
+      const existing = priceLinesRef.current.get(a.id);
+      const title = `🔔 ${a.direction === 'above' ? '▲' : '▼'}`;
+      if (existing) {
+        existing.applyOptions({ price: a.price, title });
+      } else {
+        const line = series.createPriceLine({
+          price: a.price,
+          color: '#f59e0b',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title,
+        });
+        priceLinesRef.current.set(a.id, line);
+      }
+    }
+  }, [alerts]);
+
+  const tbl = !isSingle ? snapshot?.table : null;
+
+  const commitTextDrawing = () => {
+    if (!pendingText) return;
+    const label = pendingText.value.trim();
+    if (label) {
+      onCreateDrawing(pane.id, 'text', {
+        t1: pendingText.t1,
+        p1: pendingText.p1,
+        text: label,
+      });
+    }
+    setPendingText(null);
+    setActiveTool('cursor');
+  };
+
+  const renderRuler = () => {
+    if (!ruler) return null;
+    const left = Math.min(ruler.startX, ruler.currX);
+    const top = Math.min(ruler.startY, ruler.currY);
+    const width = Math.max(2, Math.abs(ruler.currX - ruler.startX));
+    const height = Math.max(2, Math.abs(ruler.currY - ruler.startY));
+    const diff = ruler.currPrice - ruler.startPrice;
+    const pct = ruler.startPrice !== 0 ? (diff / ruler.startPrice) * 100 : 0;
+    const isUp = diff >= 0;
+    const barsCount =
+      ruler.startLogical !== null && ruler.currLogical !== null
+        ? Math.abs(Math.round(ruler.currLogical - ruler.startLogical))
+        : null;
+
+    const labelLeft = Math.max(8, left + width / 2 - 65);
+    const labelTop = isUp ? Math.max(8, top - 34) : top + height + 6;
+
+    return (
+      <div className="ruler-layer">
+        <div
+          className={`ruler-box ${isUp ? 'ruler-up' : 'ruler-down'}`}
+          style={{ left, top, width, height }}
+        />
+        <div
+          className={`ruler-label ${isUp ? 'ruler-up' : 'ruler-down'}`}
+          style={{ left: labelLeft, top: labelTop }}
+        >
+          <span className="ruler-pct">
+            {pct >= 0 ? '+' : ''}
+            {pct.toFixed(2)}%
+          </span>
+          <span className="ruler-diff">
+            ({diff >= 0 ? '+' : ''}
+            {diff.toFixed(3)})
+          </span>
+          {barsCount !== null && <span className="ruler-bars">{barsCount} бар.</span>}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="chart-pane">
+      <div className="pane-header">
+        <div className="pane-title-group">
+          <span className="pane-pair">
+            {isSingle ? cfg.instrument1 : `${cfg.instrument1}/${cfg.instrument2}`}
+          </span>
+          <span className="pane-meta">
+            {isSingle ? '1 тикер' : `${cfg.spread_type === 'Divide' ? '÷' : '−'} ×${cfg.multiplier}`}
+          </span>
+          {snapshot?.lastPrice !== null && snapshot?.lastPrice !== undefined && (
+            <span className="pane-price">{snapshot.lastPrice.toFixed(3)}</span>
+          )}
+        </div>
+
+        <div className="pane-actions">
+          <div className="tf-group">
+            {TF_BUTTONS.map((b) => (
+              <button
+                key={b.sec}
+                type="button"
+                className={`tf-btn ${cfg.base_tf_sec === b.sec ? 'active' : ''}`}
+                onClick={() => onChangeTf(pane.id, b.sec)}
+              >
+                {b.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="alert-pill-wrap">
+            <button
+              type="button"
+              className={`pane-icon-btn ${alerts.length > 0 ? 'has-alerts' : ''}`}
+              onClick={() => setShowAlertList((v) => !v)}
+              title="Активные алерты"
+            >
+              <Bell size={13} />
+              {alerts.length > 0 && <span>{alerts.length}</span>}
+            </button>
+
+            {showAlertList && alerts.length > 0 && (
+              <div className="alert-popover">
+                <div className="alert-popover-title">Алерты ({alerts.length})</div>
+                {alerts.map((a) => (
+                  <div key={a.id} className="alert-popover-row">
+                    <span>
+                      {a.direction === 'above' ? '▲' : '▼'} {a.price.toFixed(4)}
+                    </span>
+                    <button
+                      type="button"
+                      className="alert-del-btn"
+                      onClick={() => onDeleteAlert(a.id)}
+                      title="Удалить алерт"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="pane-icon-btn"
+            onClick={() => onOpenSettings(pane)}
+            title="Настройки окна"
+          >
+            <Settings size={13} />
+          </button>
+
+          <button
+            type="button"
+            className="pane-icon-btn pane-close-btn"
+            onClick={() => onDeletePane(pane.id)}
+            title="Закрыть окно"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      </div>
+
+      <div className="pane-body">
+        <aside className="draw-toolbar" title="Инструменты рисования (ЛКМ — перетащить, ПКМ — удалить)">
+          {DRAWING_TOOLS.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              className={`draw-tool-btn ${activeTool === t.id ? 'active' : ''}`}
+              onClick={() => setActiveTool(t.id)}
+              title={t.label}
+            >
+              {t.icon}
+            </button>
+          ))}
+          <div className="draw-tool-divider" />
+          <button
+            type="button"
+            className={`draw-tool-btn ${magnetEnabled ? 'magnet-active' : ''}`}
+            onClick={() => setMagnetEnabled((v) => !v)}
+            title={
+              magnetEnabled
+                ? 'Магнит к OHLC свечей ВКЛ (кроме алертов)'
+                : 'Магнит к OHLC свечей ВЫКЛ (кроме алертов)'
+            }
+          >
+            <Magnet size={13} />
+          </button>
+          {drawings.length > 0 && (
+            <button
+              type="button"
+              className="draw-tool-btn draw-tool-clear"
+              onClick={() => onClearDrawings(pane.id)}
+              title={`Удалить все рисунки (${drawings.length})`}
+            >
+              <Trash2 size={13} />
+            </button>
+          )}
+        </aside>
+
+        <div className="pane-canvas-wrap">
+          <div
+            ref={containerRef}
+            className="pane-canvas"
+            style={{ cursor: activeTool !== 'cursor' ? 'crosshair' : hoverCursor }}
+          />
+          {renderRuler()}
+
+          {pendingText && (
+            <div
+              className="inline-text-popover"
+              style={{ left: Math.max(8, pendingText.x), top: Math.max(8, pendingText.y - 16) }}
+            >
+              <input
+                autoFocus
+                type="text"
+                value={pendingText.value}
+                onChange={(e) => setPendingText((p) => (p ? { ...p, value: e.target.value } : null))}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitTextDrawing();
+                  } else if (e.key === 'Escape') {
+                    setPendingText(null);
+                    setActiveTool('cursor');
+                  }
+                }}
+                placeholder="Текст заметки + Enter"
+              />
+            </div>
+          )}
+
+          {contextMenu && (
+            <div
+              className="chart-context-menu"
+              style={{ left: contextMenu.x, top: contextMenu.y }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {contextMenu.target === 'alert' ? (
+                <>
+                  <div className="context-menu-header">
+                    Алерт {contextMenu.alert.direction === 'above' ? '▲' : '▼'}{' '}
+                    {contextMenu.alert.price.toFixed(4)}
+                  </div>
+                  {contextMenu.editingPrice !== null ? (
+                    <form
+                      className="context-price-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const val = Number(contextMenu.editingPrice);
+                        if (Number.isFinite(val)) {
+                          onUpdateAlert(contextMenu.alert.id, Number(val.toFixed(4)));
+                        }
+                        setContextMenu(null);
+                      }}
+                    >
+                      <input
+                        autoFocus
+                        type="number"
+                        step="any"
+                        value={contextMenu.editingPrice}
+                        onChange={(e) =>
+                          setContextMenu((cm) =>
+                            cm && cm.target === 'alert' ? { ...cm, editingPrice: e.target.value } : cm,
+                          )
+                        }
+                      />
+                      <button type="submit" className="context-save-btn">
+                        ОК
+                      </button>
+                    </form>
+                  ) : (
+                    <button
+                      type="button"
+                      className="context-menu-item"
+                      onClick={() =>
+                        setContextMenu((cm) =>
+                          cm && cm.target === 'alert'
+                            ? { ...cm, editingPrice: String(cm.alert.price) }
+                            : cm,
+                        )
+                      }
+                    >
+                      Изменить цену...
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="context-menu-item context-menu-danger"
+                    onClick={() => {
+                      onDeleteAlert(contextMenu.alert.id);
+                      setContextMenu(null);
+                    }}
+                  >
+                    Удалить алерт
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="context-menu-header">
+                    {KIND_LABELS[contextMenu.drawing.kind]}
+                  </div>
+                  <button
+                    type="button"
+                    className="context-menu-item"
+                    onClick={() => {
+                      setStylingDrawing(contextMenu.drawing);
+                      setContextMenu(null);
+                    }}
+                  >
+                    Настройки стиля...
+                  </button>
+                  <button
+                    type="button"
+                    className="context-menu-item context-menu-danger"
+                    onClick={() => {
+                      onDeleteDrawing(contextMenu.drawing.id);
+                      setContextMenu(null);
+                    }}
+                  >
+                    Удалить
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
+          {!snapshot && <div className="pane-loading">Загрузка данных...</div>}
+
+          {tbl && (
+            <table className="mtf-info-table">
+              <thead>
+                <tr>
+                  <th>ТФ</th>
+                  <th>Уровень</th>
+                  <th>σ (BB 1)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {tbl.rows.map((r, i) => {
+                  const lv = formatLevel(r.show, r.active, r.up, r.down, isLight);
+                  return (
+                    <tr key={i}>
+                      <td>{r.tf}</td>
+                      <td style={{ color: lv.color }}>{lv.text}</td>
+                      <td className="z-cell">{formatZ(r.z)}</td>
+                    </tr>
+                  );
+                })}
+                <tr className="summary-row">
+                  <td>ВСЕ ТФ</td>
+                  <td
+                    style={{
+                      color: tbl.allUp > 0 ? cfg.up_col : tbl.allDn > 0 ? cfg.dn_col : '#6b7280',
+                    }}
+                  >
+                    {tbl.allUp > 0 ? `▲ ур.${tbl.allUp}` : tbl.allDn > 0 ? `▼ ур.${tbl.allDn}` : '—'}
+                  </td>
+                  <td />
+                </tr>
+                <tr className="footer-row">
+                  <td style={{ color: isLight ? '#ca8a04' : '#eab308' }}>{tbl.spreadType}</td>
+                  <td style={{ color: isLight ? '#0284c7' : '#22d3ee' }}>{tbl.instrument1}</td>
+                  <td style={{ color: isLight ? '#ea580c' : '#fb923c' }}>{tbl.instrument2}</td>
+                </tr>
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
+      {stylingDrawing && (
+        <DrawingStyleModal
+          drawing={stylingDrawing}
+          onClose={() => setStylingDrawing(null)}
+          onSave={onUpdateDrawing}
+        />
+      )}
+    </div>
+  );
+};

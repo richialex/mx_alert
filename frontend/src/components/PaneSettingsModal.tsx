@@ -1,0 +1,265 @@
+import React, { useState } from 'react';
+import { X } from 'lucide-react';
+import { PaneInfo, SpreadConfig } from '../types';
+
+interface Props {
+  pane: PaneInfo;
+  onClose: () => void;
+  onSave: (paneId: string, config: SpreadConfig) => Promise<void>;
+}
+
+const TF_OPTIONS = [
+  { label: '1m', value: 60 },
+  { label: '5m', value: 300 },
+  { label: '15m', value: 900 },
+  { label: '30m', value: 1800 },
+  { label: '1H', value: 3600 },
+  { label: '4H', value: 14400 },
+  { label: '1D', value: 86400 },
+];
+
+export const PaneSettingsModal: React.FC<Props> = ({ pane, onClose, onSave }) => {
+  const [form, setForm] = useState<SpreadConfig>({ ...pane.config });
+  const [saving, setSaving] = useState(false);
+
+  const set = <K extends keyof SpreadConfig>(key: K, value: SpreadConfig[K]) => {
+    setForm((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await onSave(pane.id, {
+        ...form,
+        instrument1: form.instrument1.trim().toUpperCase(),
+        instrument2: form.instrument2.trim().toUpperCase(),
+      });
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h3>
+            {form.mode === 'single'
+              ? `Настройки графика — окно #${pane.slotIndex + 1}`
+              : `Настройки Spread MTF — окно #${pane.slotIndex + 1}`}
+          </h3>
+          <button type="button" className="icon-btn" onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="modal-body">
+          {form.mode === 'single' ? (
+            <div className="settings-section">
+              <div className="section-title">Инструмент</div>
+              <label className="field">
+                <span>Тикер (MOEX)</span>
+                <input
+                  value={form.instrument1}
+                  onChange={(e) => set('instrument1', e.target.value)}
+                  placeholder="TATN"
+                />
+              </label>
+            </div>
+          ) : (
+            <>
+          <div className="settings-section">
+            <div className="section-title">1. Инструменты и спред</div>
+            <div className="grid-2">
+              <label className="field">
+                <span>Instrument 1</span>
+                <input
+                  value={form.instrument1}
+                  onChange={(e) => set('instrument1', e.target.value)}
+                  placeholder="TATN"
+                />
+              </label>
+              <label className="field">
+                <span>Instrument 2</span>
+                <input
+                  value={form.instrument2}
+                  onChange={(e) => set('instrument2', e.target.value)}
+                  placeholder="TATNP"
+                />
+              </label>
+              <label className="field">
+                <span>Multiplier</span>
+                <input
+                  type="number"
+                  step="any"
+                  value={form.multiplier}
+                  onChange={(e) => set('multiplier', Number(e.target.value) || 1)}
+                />
+              </label>
+              <label className="field">
+                <span>Spread Calculation</span>
+                <select
+                  value={form.spread_type}
+                  onChange={(e) => set('spread_type', e.target.value as 'Divide' | 'Subtract')}
+                >
+                  <option value="Divide">Divide</option>
+                  <option value="Subtract">Subtract</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div className="settings-section">
+            <div className="section-title">2. Полосы Боллинджера (общие для всех ТФ)</div>
+            <div className="bb-row">
+              <label className="checkbox-inline">
+                <input type="checkbox" checked={form.line1} onChange={(e) => set('line1', e.target.checked)} />
+                <span>BB 1</span>
+              </label>
+              <label className="field-inline">
+                <span>Период</span>
+                <input type="number" min={2} value={form.len1} onChange={(e) => set('len1', Number(e.target.value))} />
+              </label>
+              <label className="field-inline">
+                <span>σ</span>
+                <input type="number" step="0.1" min={0.1} value={form.mult1} onChange={(e) => set('mult1', Number(e.target.value))} />
+              </label>
+            </div>
+            <div className="bb-row">
+              <label className="checkbox-inline">
+                <input type="checkbox" checked={form.line2} onChange={(e) => set('line2', e.target.checked)} />
+                <span>BB 2</span>
+              </label>
+              <label className="field-inline">
+                <span>Период</span>
+                <input type="number" min={2} value={form.len2} onChange={(e) => set('len2', Number(e.target.value))} />
+              </label>
+              <label className="field-inline">
+                <span>σ</span>
+                <input type="number" step="0.1" min={0.1} value={form.mult2} onChange={(e) => set('mult2', Number(e.target.value))} />
+              </label>
+            </div>
+            <div className="bb-row">
+              <label className="checkbox-inline">
+                <input type="checkbox" checked={form.line3} onChange={(e) => set('line3', e.target.checked)} />
+                <span>BB 3</span>
+              </label>
+              <label className="field-inline">
+                <span>Период</span>
+                <input type="number" min={2} value={form.len3} onChange={(e) => set('len3', Number(e.target.value))} />
+              </label>
+              <label className="field-inline">
+                <span>σ</span>
+                <input type="number" step="0.1" min={0.1} value={form.mult3} onChange={(e) => set('mult3', Number(e.target.value))} />
+              </label>
+            </div>
+            <div className="checks-row">
+              <label className="checkbox-inline">
+                <input type="checkbox" checked={form.show_main} onChange={(e) => set('show_main', e.target.checked)} />
+                <span>Полосы текущего графика</span>
+              </label>
+              <label className="checkbox-inline">
+                <input type="checkbox" checked={form.show_mid} onChange={(e) => set('show_mid', e.target.checked)} />
+                <span>Средние линии (по BB 1)</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="settings-section">
+            <div className="section-title">3. Таймфреймы (свечи, сигнал и средние)</div>
+            <div className="bb-row">
+              <label className="checkbox-inline">
+                <input type="checkbox" checked={form.show1} onChange={(e) => set('show1', e.target.checked)} />
+                <span>ТФ 1</span>
+              </label>
+              <select value={form.tf1_sec} onChange={(e) => set('tf1_sec', Number(e.target.value))}>
+                {TF_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>{o.label}</option>
+                ))}
+              </select>
+              <label className="checkbox-inline">
+                <input type="checkbox" checked={form.bb_t1} onChange={(e) => set('bb_t1', e.target.checked)} />
+                <span>Средняя ТФ 1</span>
+              </label>
+            </div>
+            <div className="bb-row">
+              <label className="checkbox-inline">
+                <input type="checkbox" checked={form.show2} onChange={(e) => set('show2', e.target.checked)} />
+                <span>ТФ 2</span>
+              </label>
+              <select value={form.tf2_sec} onChange={(e) => set('tf2_sec', Number(e.target.value))}>
+                {TF_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>{o.label}</option>
+                ))}
+              </select>
+              <label className="checkbox-inline">
+                <input type="checkbox" checked={form.bb_t2} onChange={(e) => set('bb_t2', e.target.checked)} />
+                <span>Средняя ТФ 2</span>
+              </label>
+            </div>
+            <div className="bb-row">
+              <label className="checkbox-inline">
+                <input type="checkbox" checked={form.show3} onChange={(e) => set('show3', e.target.checked)} />
+                <span>ТФ 3</span>
+              </label>
+              <select value={form.tf3_sec} onChange={(e) => set('tf3_sec', Number(e.target.value))}>
+                {TF_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>{o.label}</option>
+                ))}
+              </select>
+              <label className="checkbox-inline">
+                <input type="checkbox" checked={form.bb_t3} onChange={(e) => set('bb_t3', e.target.checked)} />
+                <span>Средняя ТФ 3</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="settings-section">
+            <div className="section-title">4. Заливка фона и Telegram MTF-сигналы</div>
+            <div className="checks-row">
+              <label className="checkbox-inline">
+                <input type="checkbox" checked={form.use_bg} onChange={(e) => set('use_bg', e.target.checked)} />
+                <span>Заливать фон при сигнале</span>
+              </label>
+              <label className="checkbox-inline">
+                <input
+                  type="checkbox"
+                  checked={form.mtf_alerts_enabled}
+                  onChange={(e) => set('mtf_alerts_enabled', e.target.checked)}
+                />
+                <span>Слать авто-сигналы MTF (ур. 1–3) в Telegram</span>
+              </label>
+            </div>
+            <div className="grid-3">
+              <label className="field">
+                <span>Ур. 1 (%)</span>
+                <input type="number" min={0} max={100} value={form.op1} onChange={(e) => set('op1', Number(e.target.value))} />
+              </label>
+              <label className="field">
+                <span>Ур. 2 (%)</span>
+                <input type="number" min={0} max={100} value={form.op2} onChange={(e) => set('op2', Number(e.target.value))} />
+              </label>
+              <label className="field">
+                <span>Ур. 3 (%)</span>
+                <input type="number" min={0} max={100} value={form.op3} onChange={(e) => set('op3', Number(e.target.value))} />
+              </label>
+            </div>
+          </div>
+            </>
+          )}
+
+          <div className="modal-footer">
+            <button type="button" className="btn btn-secondary" onClick={onClose}>
+              Отмена
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={saving}>
+              {saving ? 'Применение...' : 'Применить'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};

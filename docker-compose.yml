@@ -1,0 +1,20 @@
+services:
+  spread-mtf:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: spread-mtf
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    environment:
+      DB_PATH: /app/data/spread_mtf.db
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,200 @@
+export type LayoutType = '1x1' | '2x1' | '2x2' | '3x2';
+export type PaneMode = 'single' | 'spread';
+export type ThemeMode = 'dark' | 'light';
+export type DrawingKind = 'hline' | 'ray' | 'trendline' | 'rect' | 'text' | 'marker_up' | 'marker_down';
+export type DrawingTool = 'cursor' | DrawingKind;
+
+export interface HealthInfo {
+  ok: boolean;
+  provider: string;
+  providerConnected?: boolean;
+  telegramBotConfigured: boolean;
+  telegramBotUsername: string;
+  passwordAuthEnabled?: boolean;
+  devAuthBypass: boolean;
+}
+
+export interface UserInfo {
+  id: string;
+  username: string;
+  firstName: string;
+  telegramId: number | null;
+  layout: LayoutType;
+}
+
+export interface SpreadConfig {
+  mode: PaneMode;
+  instrument1: string;
+  instrument2: string;
+  multiplier: number;
+  spread_type: 'Divide' | 'Subtract';
+  base_tf_sec: number;
+
+  len1: number;
+  mult1: number;
+  line1: boolean;
+  len2: number;
+  mult2: number;
+  line2: boolean;
+  len3: number;
+  mult3: number;
+  line3: boolean;
+
+  show_main: boolean;
+  main_col: string;
+  show_mid: boolean;
+
+  show1: boolean;
+  tf1_sec: number;
+  up1: string;
+  dn1: string;
+
+  show2: boolean;
+  tf2_sec: number;
+  up2: string;
+  dn2: string;
+
+  show3: boolean;
+  tf3_sec: number;
+  up3: string;
+  dn3: string;
+
+  bb_t1: boolean;
+  bcol1: string;
+  bb_t2: boolean;
+  bcol2: string;
+  bb_t3: boolean;
+  bcol3: string;
+
+  use_bg: boolean;
+  up_col: string;
+  dn_col: string;
+  op1: number;
+  op2: number;
+  op3: number;
+
+  mtf_alerts_enabled: boolean;
+}
+
+export interface PaneInfo {
+  id: string;
+  slotIndex: number;
+  config: SpreadConfig;
+}
+
+export interface AlertInfo {
+  id: string;
+  paneId: string;
+  price: number;
+  direction: 'above' | 'below';
+  active: boolean;
+  createdAt: number;
+}
+
+export interface DrawingData {
+  t1: number;
+  p1: number;
+  t2?: number;
+  p2?: number;
+  text?: string;
+  color?: string;
+  lineWidth?: number;
+  lineStyle?: 'solid' | 'dashed' | 'dotted';
+  fontSize?: number;
+  size?: number;
+  fillOpacity?: number;
+}
+
+export interface DrawingInfo {
+  id: string;
+  paneId: string;
+  kind: DrawingKind;
+  data: DrawingData;
+  createdAt: number;
+}
+
+export interface OhlcPoint {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+export interface LinePoint {
+  time: number;
+  value: number;
+}
+
+export interface HtfCandle {
+  tfIndex: 1 | 2 | 3;
+  tStart: number;
+  tEnd: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  isUp: boolean;
+}
+
+export interface BgSignal {
+  time: number;
+  direction: 'up' | 'down';
+  level: number;
+  opacity: number;
+}
+
+export interface InfoTableRow {
+  tf: string;
+  show: boolean;
+  active: boolean;
+  up: number;
+  down: number;
+  z: number | null;
+}
+
+export interface InfoTableData {
+  rows: InfoTableRow[];
+  allUp: number;
+  allDn: number;
+  spreadType: string;
+  instrument1: string;
+  instrument2: string;
+}
+
+export interface SpreadSnapshot {
+  candles: OhlcPoint[];
+  bbMain: {
+    u1: LinePoint[];
+    l1: LinePoint[];
+    u2: LinePoint[];
+    l2: LinePoint[];
+    u3: LinePoint[];
+    l3: LinePoint[];
+    mid: LinePoint[];
+  };
+  htfBasis: {
+    tf1: LinePoint[];
+    tf2: LinePoint[];
+    tf3: LinePoint[];
+  };
+  htfCandles: HtfCandle[];
+  bgSignals: BgSignal[];
+  table: InfoTableData | null;
+  lastPrice: number | null;
+  transitions: Array<{ direction: 'up' | 'down'; level: number }>;
+}
+
+export interface WorkspaceResponse {
+  user: UserInfo;
+  panes: PaneInfo[];
+  alerts: AlertInfo[];
+  drawings: DrawingInfo[];
+}
+
+export interface ToastItem {
+  id: string;
+  title: string;
+  message: string;
+  kind: 'alert' | 'signal' | 'info';
+}

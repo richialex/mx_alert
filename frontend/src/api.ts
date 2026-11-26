@@ -1,0 +1,133 @@
+import {
+  AlertInfo,
+  DrawingData,
+  DrawingInfo,
+  DrawingKind,
+  HealthInfo,
+  LayoutType,
+  PaneInfo,
+  PaneMode,
+  SpreadConfig,
+  SpreadSnapshot,
+  UserInfo,
+  WorkspaceResponse,
+} from './types';
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+    ...init,
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const err = await res.json();
+      if (err?.detail) detail = String(err.detail);
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getHealth: () => request<HealthInfo>('/api/health'),
+  getMe: () => request<{ user: UserInfo }>('/api/auth/me'),
+  devLogin: (username: string, telegramId?: number | null) =>
+    request<{ user: UserInfo }>('/api/auth/dev', {
+      method: 'POST',
+      body: JSON.stringify({ username, telegram_id: telegramId ?? null }),
+    }),
+  passwordLogin: (username: string, password: string) =>
+    request<{ user: UserInfo }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  telegramLogin: (payload: Record<string, unknown>) =>
+    request<{ user: UserInfo }>('/api/auth/telegram', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  updateTelegramId: (telegramId: number) =>
+    request<{ user: UserInfo }>('/api/auth/telegram-id', {
+      method: 'PUT',
+      body: JSON.stringify({ telegram_id: telegramId }),
+    }),
+  testTelegram: () =>
+    request<{ ok: boolean; detail: string }>('/api/auth/test-telegram', {
+      method: 'POST',
+    }),
+  getWorkspace: () => request<WorkspaceResponse>('/api/workspace'),
+  updateLayout: (layout: LayoutType) =>
+    request<{ layout: LayoutType }>('/api/workspace/layout', {
+      method: 'PUT',
+      body: JSON.stringify({ layout }),
+    }),
+  getPaneSnapshot: (paneId: string) =>
+    request<{ pane: PaneInfo; snapshot: SpreadSnapshot }>(`/api/panes/${paneId}/snapshot`),
+  createPane: (payload: {
+    mode: PaneMode;
+    instrument1: string;
+    instrument2?: string;
+    multiplier?: number;
+    spread_type?: 'Divide' | 'Subtract';
+    base_tf_sec?: number;
+    slot_index?: number;
+  }) =>
+    request<{ pane: PaneInfo; snapshot: SpreadSnapshot }>('/api/panes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deletePane: (paneId: string) =>
+    request<{ ok: boolean }>(`/api/panes/${paneId}`, {
+      method: 'DELETE',
+    }),
+  updatePaneConfig: (paneId: string, config: Partial<SpreadConfig>) =>
+    request<{ pane: PaneInfo; snapshot: SpreadSnapshot }>(`/api/panes/${paneId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ config }),
+    }),
+  createAlert: (paneId: string, price: number) =>
+    request<{ alert: AlertInfo }>(`/api/panes/${paneId}/alerts`, {
+      method: 'POST',
+      body: JSON.stringify({ price }),
+    }),
+  updateAlert: (alertId: string, price: number) =>
+    request<{ alert: AlertInfo }>(`/api/alerts/${alertId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ price }),
+    }),
+  deleteAlert: (alertId: string) =>
+    request<{ ok: boolean }>(`/api/alerts/${alertId}`, {
+      method: 'DELETE',
+    }),
+  createDrawing: (paneId: string, kind: DrawingKind, data: DrawingData) =>
+    request<{ drawing: DrawingInfo }>(`/api/panes/${paneId}/drawings`, {
+      method: 'POST',
+      body: JSON.stringify({ kind, data }),
+    }),
+  updateDrawing: (drawingId: string, data: DrawingData) =>
+    request<{ drawing: DrawingInfo }>(`/api/drawings/${drawingId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ data }),
+    }),
+  deleteDrawing: (drawingId: string) =>
+    request<{ ok: boolean }>(`/api/drawings/${drawingId}`, {
+      method: 'DELETE',
+    }),
+  clearPaneDrawings: (paneId: string) =>
+    request<{ removed: number }>(`/api/panes/${paneId}/drawings`, {
+      method: 'DELETE',
+    }),
+};
+
+export function createWebSocketUrl(): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws`;
+}

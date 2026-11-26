@@ -1,0 +1,17 @@
+.env
+data/
+*.db
+*.db-wal
+*.db-shm
+*.tar.gz
+
+backend/.venv/
+backend/.pytest_cache/
+**/__pycache__/
+*.py[cod]
+
+frontend/node_modules/
+frontend/dist/
+
+.vscode/
+.idea/

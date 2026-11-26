@@ -1,0 +1,484 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CandlestickChart, GitCompareArrows, Plus } from 'lucide-react';
+import { api, createWebSocketUrl } from './api';
+import { AddPaneModal } from './components/AddPaneModal';
+import { LoginScreen } from './components/LoginScreen';
+import { PaneSettingsModal } from './components/PaneSettingsModal';
+import { SpreadChartPane } from './components/SpreadChartPane';
+import { ToastContainer } from './components/ToastContainer';
+import { TopBar } from './components/TopBar';
+import {
+  AlertInfo,
+  BgSignal,
+  DrawingData,
+  DrawingInfo,
+  DrawingKind,
+  HealthInfo,
+  HtfCandle,
+  InfoTableData,
+  LayoutType,
+  LinePoint,
+  OhlcPoint,
+  PaneInfo,
+  PaneMode,
+  SpreadConfig,
+  SpreadSnapshot,
+  ThemeMode,
+  ToastItem,
+  UserInfo,
+} from './types';
+
+interface PaneTickPayload {
+  candle: OhlcPoint | null;
+  bbMain: Record<string, LinePoint>;
+  htfBasis: Record<string, LinePoint>;
+  htfCandles: HtfCandle[];
+  bgSignal: BgSignal | null;
+  table: InfoTableData | null;
+  lastPrice: number | null;
+}
+
+function upsertTimePoint<T extends { time: number }>(arr: T[], pt: T | undefined | null, maxLen = 800): T[] {
+  if (!pt) return arr;
+  if (arr.length === 0) return [pt];
+  const last = arr[arr.length - 1];
+  if (last.time === pt.time) {
+    const copy = arr.slice();
+    copy[copy.length - 1] = pt;
+    return copy;
+  }
+  if (pt.time > last.time) {
+    const copy = [...arr, pt];
+    return copy.length > maxLen ? copy.slice(copy.length - maxLen) : copy;
+  }
+  return arr;
+}
+
+function mergePaneTick(prev: SpreadSnapshot | undefined, tick: PaneTickPayload): SpreadSnapshot | undefined {
+  if (!prev || !tick.candle) return prev;
+  const candles = upsertTimePoint(prev.candles, tick.candle);
+  const bbMain = {
+    u1: upsertTimePoint(prev.bbMain.u1, tick.bbMain.u1),
+    l1: upsertTimePoint(prev.bbMain.l1, tick.bbMain.l1),
+    u2: upsertTimePoint(prev.bbMain.u2, tick.bbMain.u2),
+    l2: upsertTimePoint(prev.bbMain.l2, tick.bbMain.l2),
+    u3: upsertTimePoint(prev.bbMain.u3, tick.bbMain.u3),
+    l3: upsertTimePoint(prev.bbMain.l3, tick.bbMain.l3),
+    mid: upsertTimePoint(prev.bbMain.mid, tick.bbMain.mid),
+  };
+  const htfBasis = {
+    tf1: upsertTimePoint(prev.htfBasis.tf1, tick.htfBasis.tf1),
+    tf2: upsertTimePoint(prev.htfBasis.tf2, tick.htfBasis.tf2),
+    tf3: upsertTimePoint(prev.htfBasis.tf3, tick.htfBasis.tf3),
+  };
+  let htfCandles = prev.htfCandles.slice();
+  for (const hc of tick.htfCandles) {
+    const idx = htfCandles.findIndex((x) => x.tfIndex === hc.tfIndex && x.tStart === hc.tStart);
+    if (idx >= 0) htfCandles[idx] = hc;
+    else htfCandles.push(hc);
+  }
+  const bgSignals = upsertTimePoint(prev.bgSignals, tick.bgSignal);
+  return {
+    ...prev,
+    candles,
+    bbMain,
+    htfBasis,
+    htfCandles,
+    bgSignals,
+    table: tick.table ?? prev.table,
+    lastPrice: tick.lastPrice ?? prev.lastPrice,
+  };
+}
+
+const LAYOUT_COUNTS: Record<LayoutType, number> = {
+  '1x1': 1,
+  '2x1': 2,
+  '2x2': 4,
+  '3x2': 6,
+};
+
+function getInitialTheme(): ThemeMode {
+  const saved = window.localStorage.getItem('spread_mtf_theme');
+  return saved === 'light' ? 'light' : 'dark';
+}
+
+export function App() {
+  const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [user, setUser] = useState<UserInfo | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [panes, setPanes] = useState<PaneInfo[]>([]);
+  const [alerts, setAlerts] = useState<AlertInfo[]>([]);
+  const [drawings, setDrawings] = useState<DrawingInfo[]>([]);
+  const [snapshots, setSnapshots] = useState<Record<string, SpreadSnapshot>>({});
+  const [layout, setLayout] = useState<LayoutType>('1x1');
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
+  const [editingPane, setEditingPane] = useState<PaneInfo | null>(null);
+  const [addModalTarget, setAddModalTarget] = useState<{ mode: PaneMode; slotIndex: number } | null>(null);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const wsRef = useRef<WebSocket | null>(null);
+  const inFlightPanesRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    window.localStorage.setItem('spread_mtf_theme', theme);
+  }, [theme]);
+
+  const pushToast = useCallback((title: string, message: string, kind: ToastItem['kind'] = 'info') => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-4), { id, title, message, kind }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 6500);
+  }, []);
+
+  const loadWorkspace = useCallback(async () => {
+    const ws = await api.getWorkspace();
+    setUser(ws.user);
+    setLayout(ws.user.layout);
+    setPanes(ws.panes);
+    setAlerts(ws.alerts);
+    setDrawings(ws.drawings ?? []);
+
+    const visibleCount = LAYOUT_COUNTS[ws.user.layout] ?? 1;
+    const initialPanes = ws.panes.filter((p) => p.slotIndex < visibleCount);
+    await Promise.all(
+      initialPanes.map(async (p) => {
+        try {
+          const res = await api.getPaneSnapshot(p.id);
+          setSnapshots((prev) => ({ ...prev, [p.id]: res.snapshot }));
+        } catch {
+          // handled via WS or retry
+        }
+      }),
+    );
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const h = await api.getHealth();
+        if (!active) return;
+        setHealth(h);
+        try {
+          await loadWorkspace();
+        } catch {
+          // not logged in yet
+        }
+      } finally {
+        if (active) setAuthChecked(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [loadWorkspace]);
+
+  // Fetch snapshots for newly exposed panes when switching layout up to 6
+  useEffect(() => {
+    if (!user || panes.length === 0) return;
+    const visibleCount = LAYOUT_COUNTS[layout] ?? 1;
+    for (const p of panes) {
+      if (p.slotIndex < visibleCount && !snapshots[p.id] && !inFlightPanesRef.current.has(p.id)) {
+        inFlightPanesRef.current.add(p.id);
+        api
+          .getPaneSnapshot(p.id)
+          .then((res) => setSnapshots((prev) => ({ ...prev, [p.id]: res.snapshot })))
+          .catch(() => {})
+          .finally(() => {
+            inFlightPanesRef.current.delete(p.id);
+          });
+      }
+    }
+  }, [layout, panes, user, snapshots]);
+
+  // WebSocket subscription while authenticated
+  useEffect(() => {
+    if (!user) return;
+    let closed = false;
+    let reconnectTimer: number | undefined;
+    let pingTimer: number | undefined;
+
+    const connect = () => {
+      if (closed) return;
+      const ws = new WebSocket(createWebSocketUrl());
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        setWsConnected(true);
+        pingTimer = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) ws.send('ping');
+        }, 20000);
+      };
+
+      ws.onmessage = (ev) => {
+        if (ev.data === 'pong') return;
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'pane_update') {
+            setSnapshots((prev) => ({ ...prev, [msg.paneId]: msg.snapshot }));
+          } else if (msg.type === 'pane_tick') {
+            setSnapshots((prev) => {
+              const merged = mergePaneTick(prev[msg.paneId], msg.tick);
+              return merged ? { ...prev, [msg.paneId]: merged } : prev;
+            });
+          } else if (msg.type === 'alert_created') {
+            const created: AlertInfo = msg.alert;
+            setAlerts((prev) => (prev.some((a) => a.id === created.id) ? prev : [...prev, created]));
+          } else if (msg.type === 'alert_updated') {
+            const updated: AlertInfo = msg.alert;
+            setAlerts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+          } else if (msg.type === 'alert_deleted') {
+            setAlerts((prev) => prev.filter((a) => a.id !== msg.alertId));
+          } else if (msg.type === 'alert_triggered') {
+            setAlerts((prev) => prev.filter((a) => a.id !== msg.alertId));
+            pushToast(`Алерт ${msg.pair}`, msg.message, 'alert');
+          } else if (msg.type === 'mtf_signal') {
+            pushToast(`Сигнал ${msg.pair}`, msg.message, 'signal');
+          }
+        } catch {
+          // ignore malformed messages
+        }
+      };
+
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (pingTimer) window.clearInterval(pingTimer);
+        if (!closed) {
+          reconnectTimer = window.setTimeout(connect, 2500);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (pingTimer) window.clearInterval(pingTimer);
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+    };
+  }, [user, pushToast]);
+
+  const handleLoggedIn = async (loggedUser: UserInfo) => {
+    setUser(loggedUser);
+    await loadWorkspace();
+  };
+
+  const handleLogout = async () => {
+    await api.logout();
+    setUser(null);
+    setPanes([]);
+    setAlerts([]);
+    setDrawings([]);
+    setSnapshots({});
+  };
+
+  const handleLayoutChange = async (nextLayout: LayoutType) => {
+    setLayout(nextLayout);
+    await api.updateLayout(nextLayout);
+  };
+
+  const handleCreatePane = async (payload: {
+    mode: PaneMode;
+    instrument1: string;
+    instrument2?: string;
+    multiplier?: number;
+    spread_type?: 'Divide' | 'Subtract';
+    base_tf_sec?: number;
+    slot_index?: number;
+  }) => {
+    const res = await api.createPane(payload);
+    setPanes((prev) => [...prev, res.pane]);
+    setSnapshots((prev) => ({ ...prev, [res.pane.id]: res.snapshot }));
+  };
+
+  const handleDeletePane = async (paneId: string) => {
+    await api.deletePane(paneId);
+    setPanes((prev) => prev.filter((p) => p.id !== paneId));
+    setAlerts((prev) => prev.filter((a) => a.paneId !== paneId));
+    setDrawings((prev) => prev.filter((d) => d.paneId !== paneId));
+    setSnapshots((prev) => {
+      const copy = { ...prev };
+      delete copy[paneId];
+      return copy;
+    });
+  };
+
+  const handleChangeTf = async (paneId: string, baseTfSec: number) => {
+    const res = await api.updatePaneConfig(paneId, { base_tf_sec: baseTfSec });
+    setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
+    setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
+  };
+
+  const handleSaveSettings = async (paneId: string, config: SpreadConfig) => {
+    const res = await api.updatePaneConfig(paneId, config);
+    setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
+    setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
+  };
+
+  const handleCreateAlert = async (paneId: string, price: number) => {
+    const res = await api.createAlert(paneId, price);
+    setAlerts((prev) => (prev.some((a) => a.id === res.alert.id) ? prev : [...prev, res.alert]));
+    pushToast('Алерт установлен', `Уровень ${res.alert.price.toFixed(4)} сохранён (ПКМ — удалить, ЛКМ — подвинуть)`, 'info');
+  };
+
+  const handleUpdateAlert = async (alertId: string, price: number) => {
+    const res = await api.updateAlert(alertId, price);
+    setAlerts((prev) => prev.map((a) => (a.id === res.alert.id ? res.alert : a)));
+  };
+
+  const handleDeleteAlert = async (alertId: string) => {
+    await api.deleteAlert(alertId);
+    setAlerts((prev) => prev.filter((a) => a.id !== alertId));
+  };
+
+  const handleCreateDrawing = async (paneId: string, kind: DrawingKind, data: DrawingData) => {
+    const res = await api.createDrawing(paneId, kind, data);
+    setDrawings((prev) => [...prev, res.drawing]);
+  };
+
+  const handleUpdateDrawing = async (drawingId: string, data: DrawingData) => {
+    const res = await api.updateDrawing(drawingId, data);
+    setDrawings((prev) => prev.map((d) => (d.id === res.drawing.id ? res.drawing : d)));
+  };
+
+  const handleDeleteDrawing = async (drawingId: string) => {
+    await api.deleteDrawing(drawingId);
+    setDrawings((prev) => prev.filter((d) => d.id !== drawingId));
+  };
+
+  const handleClearDrawings = async (paneId: string) => {
+    await api.clearPaneDrawings(paneId);
+    setDrawings((prev) => prev.filter((d) => d.paneId !== paneId));
+  };
+
+  const handleSaveTelegramId = async (telegramId: number) => {
+    const res = await api.updateTelegramId(telegramId);
+    setUser(res.user);
+    pushToast('Telegram привязан', `Chat ID ${telegramId} сохранён для уведомлений`, 'info');
+  };
+
+  const handleTestTelegram = async () => {
+    const res = await api.testTelegram();
+    pushToast(res.ok ? 'Telegram тест OK' : 'Telegram ошибка', res.detail, res.ok ? 'info' : 'alert');
+  };
+
+  const slots = useMemo(() => {
+    const count = LAYOUT_COUNTS[layout] ?? 1;
+    const bySlot = new Map<number, PaneInfo>();
+    for (const p of panes) {
+      bySlot.set(p.slotIndex, p);
+    }
+    return Array.from({ length: count }, (_, idx) => ({
+      slotIndex: idx,
+      pane: bySlot.get(idx) ?? null,
+    }));
+  }, [panes, layout]);
+
+  if (!authChecked || !health) {
+    return <div className="boot-screen">Запуск Spread MTF Terminal...</div>;
+  }
+
+  if (!user) {
+    return <LoginScreen health={health} onLoggedIn={handleLoggedIn} />;
+  }
+
+  return (
+    <div className="app-shell">
+      <TopBar
+        user={user}
+        health={health}
+        layout={layout}
+        theme={theme}
+        wsConnected={wsConnected}
+        onLayoutChange={handleLayoutChange}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onSaveTelegramId={handleSaveTelegramId}
+        onTestTelegram={handleTestTelegram}
+        onLogout={handleLogout}
+      />
+
+      <main className={`charts-grid grid-${layout}`}>
+        {slots.map(({ slotIndex, pane }) =>
+          pane ? (
+            <SpreadChartPane
+              key={pane.id}
+              pane={pane}
+              snapshot={snapshots[pane.id]}
+              alerts={alerts.filter((a) => a.paneId === pane.id)}
+              drawings={drawings.filter((d) => d.paneId === pane.id)}
+              theme={theme}
+              onOpenSettings={setEditingPane}
+              onDeletePane={handleDeletePane}
+              onChangeTf={handleChangeTf}
+              onCreateAlert={handleCreateAlert}
+              onUpdateAlert={handleUpdateAlert}
+              onDeleteAlert={handleDeleteAlert}
+              onCreateDrawing={handleCreateDrawing}
+              onUpdateDrawing={handleUpdateDrawing}
+              onDeleteDrawing={handleDeleteDrawing}
+              onClearDrawings={handleClearDrawings}
+            />
+          ) : (
+            <div key={`empty-${slotIndex}`} className="empty-slot-pane">
+              <div className="empty-slot-badge">Окно #{slotIndex + 1}</div>
+              <div className="empty-slot-actions">
+                <button
+                  type="button"
+                  className="empty-action-btn"
+                  onClick={() => setAddModalTarget({ mode: 'single', slotIndex })}
+                >
+                  <CandlestickChart size={18} />
+                  <span>
+                    <strong>
+                      <Plus size={13} /> Добавить график
+                    </strong>
+                    <small>1 тикер</small>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="empty-action-btn empty-action-spread"
+                  onClick={() => setAddModalTarget({ mode: 'spread', slotIndex })}
+                >
+                  <GitCompareArrows size={18} />
+                  <span>
+                    <strong>
+                      <Plus size={13} /> Добавить спред
+                    </strong>
+                    <small>2 тикера (MTF)</small>
+                  </span>
+                </button>
+              </div>
+            </div>
+          ),
+        )}
+      </main>
+
+      {addModalTarget && (
+        <AddPaneModal
+          initialMode={addModalTarget.mode}
+          slotIndex={addModalTarget.slotIndex}
+          onClose={() => setAddModalTarget(null)}
+          onCreate={handleCreatePane}
+        />
+      )}
+
+      {editingPane && (
+        <PaneSettingsModal
+          pane={editingPane}
+          onClose={() => setEditingPane(null)}
+          onSave={handleSaveSettings}
+        />
+      )}
+
+      <ToastContainer
+        toasts={toasts}
+        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+      />
+    </div>
+  );
+}
+
+export default App;

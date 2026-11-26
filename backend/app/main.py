@@ -1,0 +1,504 @@
+from __future__ import annotations
+
+import hmac
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .auth import (
+    SESSION_COOKIE_NAME,
+    create_session_token,
+    get_current_user_id,
+    verify_session_token,
+    verify_telegram_login,
+)
+from .config import ROOT_DIR, Settings, get_settings
+from .db import AlertRecord, Database, DrawingRecord, PaneRecord, UserRecord, default_pane_config
+from .hub import SpreadHub
+from .providers.alor import AlorProvider
+from .providers.base import MarketDataProvider
+from .providers.moex_iss import MoexIssProvider
+from .spread_engine import SpreadConfig
+from .telegram_bot import TelegramNotifier
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logger = logging.getLogger(__name__)
+
+
+def build_provider(settings: Settings) -> MarketDataProvider:
+    kind = settings.resolved_provider
+    if kind == "alor" and settings.alor_refresh_token.strip():
+        logger.info("Using AlorProvider (exchange=%s, board=%s)", settings.alor_exchange, settings.alor_board)
+        return AlorProvider(
+            refresh_token=settings.alor_refresh_token,
+            exchange=settings.alor_exchange,
+            board=settings.alor_board,
+        )
+    if kind == "mock":
+        logger.info("Using MoexIssProvider in mock mode")
+        return MoexIssProvider(simulate_live=settings.simulate_live_ticks, force_mock=True)
+    logger.info("Using MoexIssProvider (simulate_live=%s)", settings.simulate_live_ticks)
+    return MoexIssProvider(simulate_live=settings.simulate_live_ticks, force_mock=False)
+
+
+class DevLoginRequest(BaseModel):
+    username: str = "trader"
+    telegram_id: int | None = None
+
+
+class PasswordLoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class UpdateTelegramIdRequest(BaseModel):
+    telegram_id: int
+
+
+class LayoutUpdateRequest(BaseModel):
+    layout: str = Field(pattern="^(1x1|2x1|2x2|3x2)$")
+
+
+class CreateAlertRequest(BaseModel):
+    price: float
+
+
+class UpdateAlertRequest(BaseModel):
+    price: float
+
+
+class CreateDrawingRequest(BaseModel):
+    kind: Literal["hline", "ray", "trendline", "rect", "text", "marker_up", "marker_down"]
+    data: dict[str, Any]
+
+
+class UpdateDrawingRequest(BaseModel):
+    data: dict[str, Any]
+
+
+class CreatePaneRequest(BaseModel):
+    mode: Literal["single", "spread"] = "spread"
+    instrument1: str = "TATN"
+    instrument2: str = "TATNP"
+    multiplier: float = 100.0
+    spread_type: Literal["Divide", "Subtract"] = "Divide"
+    base_tf_sec: int = 60
+    slot_index: int | None = Field(default=None, ge=0, le=5)
+
+
+def _serialize_user(u: UserRecord) -> dict[str, Any]:
+    return {
+        "id": u.id,
+        "username": u.username,
+        "firstName": u.first_name,
+        "telegramId": u.telegram_id,
+        "layout": u.layout,
+    }
+
+
+def _serialize_pane(p: PaneRecord) -> dict[str, Any]:
+    return {
+        "id": p.id,
+        "slotIndex": p.slot_index,
+        "config": p.config,
+    }
+
+
+def _serialize_alert(a: AlertRecord) -> dict[str, Any]:
+    return {
+        "id": a.id,
+        "paneId": a.pane_id,
+        "price": a.price,
+        "direction": a.direction,
+        "active": a.active,
+        "createdAt": a.created_at,
+    }
+
+
+def _serialize_drawing(d: DrawingRecord) -> dict[str, Any]:
+    return {
+        "id": d.id,
+        "paneId": d.pane_id,
+        "kind": d.kind,
+        "data": d.data,
+        "createdAt": d.created_at,
+    }
+
+
+def create_app(
+    settings_override: Settings | None = None,
+    provider_override: MarketDataProvider | None = None,
+) -> FastAPI:
+    settings = settings_override or get_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        db = Database(settings.resolved_db_path)
+        provider = provider_override or build_provider(settings)
+        notifier = TelegramNotifier(settings.telegram_bot_token)
+        hub = SpreadHub(db=db, provider=provider, notifier=notifier)
+        app.state.settings = settings
+        app.state.db = db
+        app.state.hub = hub
+        app.state.notifier = notifier
+        await hub.startup()
+        try:
+            yield
+        finally:
+            await hub.shutdown()
+            db.close()
+
+    app = FastAPI(title="Spread MTF Terminal", lifespan=lifespan)
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def _set_session_cookie(response: Response, user_id: str) -> None:
+        token = create_session_token(user_id, settings.session_secret)
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="lax",
+            max_age=30 * 24 * 3600,
+        )
+
+    @app.get("/api/health")
+    async def health(request: Request) -> dict[str, Any]:
+        hub: SpreadHub = request.app.state.hub
+        notifier: TelegramNotifier = request.app.state.notifier
+        return {
+            "ok": True,
+            "provider": hub.provider_name,
+            "providerConnected": hub.provider_connected,
+            "telegramBotConfigured": notifier.is_configured,
+            "telegramBotUsername": settings.telegram_bot_username.strip(),
+            "passwordAuthEnabled": bool(settings.static_users_map),
+            "devAuthBypass": settings.allow_dev_auth,
+        }
+
+    @app.post("/api/auth/login")
+    async def auth_password(payload: PasswordLoginRequest, request: Request, response: Response) -> dict[str, Any]:
+        users_map = settings.static_users_map
+        if not users_map:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Password login disabled")
+        key = payload.username.strip().lower()
+        entry = users_map.get(key)
+        if not entry or not hmac.compare_digest(entry[0], payload.password):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный логин или пароль")
+        db: Database = request.app.state.db
+        user = db.upsert_static_user(payload.username.strip(), entry[1])
+        _set_session_cookie(response, user.id)
+        return {"user": _serialize_user(user)}
+
+    @app.post("/api/auth/telegram")
+    async def auth_telegram(request: Request, response: Response) -> dict[str, Any]:
+        data = await request.json()
+        if not verify_telegram_login(data, settings.telegram_bot_token):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Telegram auth signature")
+
+        tg_id = int(data["id"])
+        allowed = settings.allowed_tg_id_set
+        if allowed and tg_id not in allowed:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Telegram user is not in allowlist")
+
+        username = str(data.get("username") or data.get("first_name") or f"user_{tg_id}")
+        first_name = str(data.get("first_name") or username)
+        db: Database = request.app.state.db
+        user = db.upsert_telegram_user(tg_id, username, first_name)
+        _set_session_cookie(response, user.id)
+        return {"user": _serialize_user(user)}
+
+    @app.post("/api/auth/dev")
+    async def auth_dev(payload: DevLoginRequest, request: Request, response: Response) -> dict[str, Any]:
+        if not settings.allow_dev_auth:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Dev login disabled")
+        if payload.telegram_id is not None and settings.allowed_tg_id_set:
+            if payload.telegram_id not in settings.allowed_tg_id_set:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Telegram user is not in allowlist")
+        db: Database = request.app.state.db
+        user = db.upsert_dev_user(payload.username, payload.telegram_id)
+        _set_session_cookie(response, user.id)
+        return {"user": _serialize_user(user)}
+
+    @app.post("/api/auth/logout")
+    async def auth_logout(response: Response) -> dict[str, bool]:
+        response.delete_cookie(SESSION_COOKIE_NAME)
+        return {"ok": True}
+
+    @app.get("/api/auth/me")
+    async def auth_me(request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        user = db.get_user(user_id)
+        if not user:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+        return {"user": _serialize_user(user)}
+
+    @app.put("/api/auth/telegram-id")
+    async def update_telegram_id(payload: UpdateTelegramIdRequest, request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        allowed = settings.allowed_tg_id_set
+        if allowed and payload.telegram_id not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Telegram ID не входит в ALLOWED_TELEGRAM_IDS",
+            )
+        db: Database = request.app.state.db
+        try:
+            user = db.update_user_telegram_id(user_id, payload.telegram_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+        if not user:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        return {"user": _serialize_user(user)}
+
+    @app.post("/api/auth/test-telegram")
+    async def test_telegram(request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        notifier: TelegramNotifier = request.app.state.notifier
+        user = db.get_user(user_id)
+        if not user:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        ok, detail = await notifier.send_message_detailed(
+            user.telegram_id,
+            f"✅ <b>Spread MTF</b>: тестовое уведомление для <b>@{user.username}</b> доставлено!",
+        )
+        return {"ok": ok, "detail": detail}
+
+    @app.get("/api/workspace")
+    async def get_workspace(request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        user = db.get_user(user_id)
+        if not user:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+        panes = db.get_user_panes(user_id)
+        alerts = db.get_user_active_alerts(user_id)
+        drawings = db.get_user_drawings(user_id)
+        return {
+            "user": _serialize_user(user),
+            "panes": [_serialize_pane(p) for p in panes],
+            "alerts": [_serialize_alert(a) for a in alerts],
+            "drawings": [_serialize_drawing(d) for d in drawings],
+        }
+
+    @app.put("/api/workspace/layout")
+    async def update_layout(payload: LayoutUpdateRequest, request: Request) -> dict[str, str]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        db.update_user_layout(user_id, payload.layout)
+        return {"layout": payload.layout}
+
+    @app.get("/api/panes/{pane_id}/snapshot")
+    async def get_pane_snapshot(pane_id: str, request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        hub: SpreadHub = request.app.state.hub
+        pane = db.get_pane(pane_id)
+        if not pane or pane.user_id != user_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
+        snapshot = await hub.ensure_pane_ready(pane)
+        return {"pane": _serialize_pane(pane), "snapshot": snapshot}
+
+    @app.post("/api/panes")
+    async def create_pane(payload: CreatePaneRequest, request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        hub: SpreadHub = request.app.state.hub
+        cfg_dict = default_pane_config(
+            instrument1=payload.instrument1.strip().upper() or "TATN",
+            instrument2=payload.instrument2.strip().upper() or "TATNP",
+            multiplier=payload.multiplier,
+            spread_type=payload.spread_type,
+            mode=payload.mode,
+        )
+        cfg_dict["base_tf_sec"] = payload.base_tf_sec
+        cfg = SpreadConfig.from_dict(cfg_dict)
+        try:
+            pane = db.create_pane(user_id, cfg.to_dict(), slot_index=payload.slot_index)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        snapshot = await hub.sync_pane_subscriptions(pane)
+        return {"pane": _serialize_pane(pane), "snapshot": snapshot}
+
+    @app.delete("/api/panes/{pane_id}")
+    async def delete_pane(pane_id: str, request: Request) -> dict[str, bool]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        hub: SpreadHub = request.app.state.hub
+        pane = db.get_pane(pane_id)
+        if not pane or pane.user_id != user_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
+        ok = db.delete_pane(pane_id, user_id)
+        if ok:
+            await hub.remove_pane(pane_id)
+        return {"ok": ok}
+
+    @app.put("/api/panes/{pane_id}")
+    async def update_pane(pane_id: str, request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        hub: SpreadHub = request.app.state.hub
+        pane = db.get_pane(pane_id)
+        if not pane or pane.user_id != user_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
+        raw_cfg = await request.json()
+        merged = {**pane.config, **(raw_cfg.get("config", raw_cfg))}
+        cfg = SpreadConfig.from_dict(merged)
+        updated = db.update_pane_config(pane_id, cfg.to_dict())
+        assert updated is not None
+        snapshot = await hub.sync_pane_subscriptions(updated)
+        return {"pane": _serialize_pane(updated), "snapshot": snapshot}
+
+    @app.post("/api/panes/{pane_id}/alerts")
+    async def create_alert(pane_id: str, payload: CreateAlertRequest, request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        hub: SpreadHub = request.app.state.hub
+        pane = db.get_pane(pane_id)
+        if not pane or pane.user_id != user_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
+
+        snapshot = await hub.ensure_pane_ready(pane)
+        last_price = snapshot.get("lastPrice")
+        direction = "above" if (last_price is None or payload.price >= float(last_price)) else "below"
+        alert = db.create_alert(user_id=user_id, pane_id=pane_id, price=payload.price, direction=direction)
+        serialized = _serialize_alert(alert)
+        await hub.broadcast_user(user_id, {"type": "alert_created", "alert": serialized})
+        return {"alert": serialized}
+
+    @app.put("/api/alerts/{alert_id}")
+    async def update_alert(alert_id: str, payload: UpdateAlertRequest, request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        hub: SpreadHub = request.app.state.hub
+        alert = db.get_alert(alert_id)
+        if not alert or alert.user_id != user_id or not alert.active:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
+        pane = db.get_pane(alert.pane_id)
+        if not pane:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
+        snapshot = await hub.ensure_pane_ready(pane)
+        last_price = snapshot.get("lastPrice")
+        direction = "above" if (last_price is None or payload.price >= float(last_price)) else "below"
+        updated = db.update_alert(alert_id, user_id, payload.price, direction)
+        if not updated:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
+        serialized = _serialize_alert(updated)
+        await hub.broadcast_user(user_id, {"type": "alert_updated", "alert": serialized})
+        return {"alert": serialized}
+
+    @app.delete("/api/alerts/{alert_id}")
+    async def delete_alert(alert_id: str, request: Request) -> dict[str, bool]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        hub: SpreadHub = request.app.state.hub
+        alert = db.get_alert(alert_id)
+        if not alert or alert.user_id != user_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
+        ok = db.delete_alert(alert_id, user_id)
+        if ok:
+            await hub.broadcast_user(user_id, {"type": "alert_deleted", "alertId": alert_id, "paneId": alert.pane_id})
+        return {"ok": ok}
+
+    @app.post("/api/panes/{pane_id}/drawings")
+    async def create_drawing(pane_id: str, payload: CreateDrawingRequest, request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        pane = db.get_pane(pane_id)
+        if not pane or pane.user_id != user_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
+        drawing = db.create_drawing(user_id=user_id, pane_id=pane_id, kind=payload.kind, data=payload.data)
+        return {"drawing": _serialize_drawing(drawing)}
+
+    @app.put("/api/drawings/{drawing_id}")
+    async def update_drawing(drawing_id: str, payload: UpdateDrawingRequest, request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        drawing = db.get_drawing(drawing_id)
+        if not drawing or drawing.user_id != user_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Drawing not found")
+        updated = db.update_drawing(drawing_id, user_id, payload.data)
+        if not updated:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Drawing not found")
+        return {"drawing": _serialize_drawing(updated)}
+
+    @app.delete("/api/drawings/{drawing_id}")
+    async def delete_drawing(drawing_id: str, request: Request) -> dict[str, bool]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        drawing = db.get_drawing(drawing_id)
+        if not drawing or drawing.user_id != user_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Drawing not found")
+        ok = db.delete_drawing(drawing_id, user_id)
+        return {"ok": ok}
+
+    @app.delete("/api/panes/{pane_id}/drawings")
+    async def clear_pane_drawings(pane_id: str, request: Request) -> dict[str, int]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        pane = db.get_pane(pane_id)
+        if not pane or pane.user_id != user_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
+        removed = db.clear_pane_drawings(pane_id, user_id)
+        return {"removed": removed}
+
+    @app.websocket("/ws")
+    async def ws_endpoint(websocket: WebSocket) -> None:
+        token = websocket.cookies.get(SESSION_COOKIE_NAME)
+        user_id = verify_session_token(token, settings.session_secret)
+        if not user_id:
+            await websocket.close(code=4401)
+            return
+
+        db: Database = websocket.app.state.db
+        user = db.get_user(user_id)
+        if not user:
+            await websocket.close(code=4401)
+            return
+
+        hub: SpreadHub = websocket.app.state.hub
+        await websocket.accept()
+        await hub.register_ws(user_id, websocket)
+        try:
+            while True:
+                msg = await websocket.receive_text()
+                if msg == "ping":
+                    await websocket.send_text("pong")
+        except WebSocketDisconnect:
+            pass
+        finally:
+            hub.unregister_ws(user_id, websocket)
+
+    # Serve compiled frontend in production
+    dist_dir = ROOT_DIR / "frontend" / "dist"
+    if dist_dir.exists():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}")
+        async def serve_spa(full_path: str) -> FileResponse:
+            target = dist_dir / full_path
+            if full_path and target.exists() and target.is_file():
+                return FileResponse(str(target))
+            return FileResponse(str(dist_dir / "index.html"))
+
+    return app
+
+
+app = create_app()
