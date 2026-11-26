@@ -9,6 +9,7 @@ interface Props {
 }
 
 const COLOR_SWATCHES = [
+  '#2962ff',
   '#38bdf8',
   '#3b82f6',
   '#a78bfa',
@@ -26,6 +27,7 @@ const KIND_TITLES: Record<DrawingKind, string> = {
   ray: 'Горизонтальный луч',
   trendline: 'Линия тренда',
   rect: 'Область (прямоугольник)',
+  price_range: 'Диапазон цен',
   text: 'Текст',
   marker_up: 'Значок вверх ▲',
   marker_down: 'Значок вниз ▼',
@@ -36,6 +38,8 @@ function defaultColorForKind(kind: DrawingKind): string {
     case 'hline':
     case 'rect':
       return '#38bdf8';
+    case 'price_range':
+      return '#2962ff';
     case 'ray':
       return '#a78bfa';
     case 'trendline':
@@ -55,16 +59,17 @@ export const DrawingStyleModal: React.FC<Props> = ({ drawing, onClose, onSave })
     color: drawing.data.color ?? defaultColorForKind(drawing.kind),
     lineWidth: drawing.data.lineWidth ?? 2,
     lineStyle: drawing.data.lineStyle ?? (drawing.kind === 'hline' ? 'dashed' : 'solid'),
-    fontSize: drawing.data.fontSize ?? 11,
+    fontSize: drawing.data.fontSize ?? (drawing.kind === 'price_range' ? 12 : 11),
     size: drawing.data.size ?? 7,
-    fillOpacity: drawing.data.fillOpacity ?? 0.14,
+    fillOpacity: drawing.data.fillOpacity ?? (drawing.kind === 'price_range' ? 0.06 : 0.14),
   }));
 
   const isLineShape =
     drawing.kind === 'hline' ||
     drawing.kind === 'ray' ||
     drawing.kind === 'trendline' ||
-    drawing.kind === 'rect';
+    drawing.kind === 'rect' ||
+    drawing.kind === 'price_range';
   const isMarker = drawing.kind === 'marker_up' || drawing.kind === 'marker_down';
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -149,16 +154,16 @@ export const DrawingStyleModal: React.FC<Props> = ({ drawing, onClose, onSave })
             </>
           )}
 
-          {drawing.kind === 'rect' && (
+          {(drawing.kind === 'rect' || drawing.kind === 'price_range') && (
             <div className="settings-section">
               <div className="section-title">
-                Прозрачность заливки: {Math.round((data.fillOpacity ?? 0.14) * 100)}%
+                Прозрачность заливки: {Math.round((data.fillOpacity ?? (drawing.kind === 'price_range' ? 0.06 : 0.14)) * 100)}%
               </div>
               <input
                 type="range"
                 min={0}
                 max={50}
-                value={Math.round((data.fillOpacity ?? 0.14) * 100)}
+                value={Math.round((data.fillOpacity ?? (drawing.kind === 'price_range' ? 0.06 : 0.14)) * 100)}
                 onChange={(e) =>
                   setData((p) => ({ ...p, fillOpacity: Number(e.target.value) / 100 }))
                 }
@@ -167,33 +172,34 @@ export const DrawingStyleModal: React.FC<Props> = ({ drawing, onClose, onSave })
           )}
 
           {drawing.kind === 'text' && (
-            <>
-              <div className="settings-section">
-                <label className="field">
-                  <span>Текст</span>
-                  <input
-                    type="text"
-                    value={data.text ?? ''}
-                    onChange={(e) => setData((p) => ({ ...p, text: e.target.value }))}
-                  />
-                </label>
+            <div className="settings-section">
+              <label className="field">
+                <span>Текст</span>
+                <input
+                  type="text"
+                  value={data.text ?? ''}
+                  onChange={(e) => setData((p) => ({ ...p, text: e.target.value }))}
+                />
+              </label>
+            </div>
+          )}
+
+          {(drawing.kind === 'text' || drawing.kind === 'price_range') && (
+            <div className="settings-section">
+              <div className="section-title">Размер шрифта</div>
+              <div className="style-btn-group">
+                {[10, 12, 14, 16, 20].map((fs) => (
+                  <button
+                    key={fs}
+                    type="button"
+                    className={`style-opt-btn ${data.fontSize === fs ? 'active' : ''}`}
+                    onClick={() => setData((p) => ({ ...p, fontSize: fs }))}
+                  >
+                    {fs}px
+                  </button>
+                ))}
               </div>
-              <div className="settings-section">
-                <div className="section-title">Размер шрифта</div>
-                <div className="style-btn-group">
-                  {[10, 12, 14, 16, 20].map((fs) => (
-                    <button
-                      key={fs}
-                      type="button"
-                      className={`style-opt-btn ${data.fontSize === fs ? 'active' : ''}`}
-                      onClick={() => setData((p) => ({ ...p, fontSize: fs }))}
-                    >
-                      {fs}px
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </>
+            </div>
           )}
 
           {isMarker && (

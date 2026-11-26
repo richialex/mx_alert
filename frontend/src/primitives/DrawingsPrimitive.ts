@@ -25,6 +25,7 @@ interface RenderDrawing {
   x2: number;
   y2: number;
   price1: number;
+  price2: number;
   data: DrawingData;
   isPreview?: boolean;
 }
@@ -53,6 +54,34 @@ function applyDash(ctx: CanvasRenderingContext2D, style: DrawingData['lineStyle'
   if (style === 'dashed') ctx.setLineDash([6 * hR, 4 * hR]);
   else if (style === 'dotted') ctx.setLineDash([2 * hR, 3 * hR]);
   else ctx.setLineDash([]);
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+function formatRangeDiff(diff: number, basePrice: number): string {
+  const decimals = Math.abs(diff) >= 10 || Math.abs(basePrice) >= 100 ? 2 : 3;
+  const sign = diff > 0 ? '+' : '';
+  return `${sign}${diff.toFixed(decimals)}`;
 }
 
 class DrawingsRenderer implements ISeriesPrimitivePaneRenderer {
@@ -169,6 +198,89 @@ class DrawingsRenderer implements ISeriesPrimitivePaneRenderer {
               ctx.fill();
             }
           }
+        } else if (item.kind === 'price_range') {
+          const badgeCol = d.color || '#2962ff';
+          const isDefaultBlue = !d.color || d.color.toLowerCase() === '#2962ff';
+          const lineCol = isDefaultBlue ? (isLight ? '#1e293b' : '#f1f5f9') : badgeCol;
+          const fillAlpha = item.isPreview ? 0.08 : d.fillOpacity ?? 0.06;
+
+          let xLeft = Math.min(x1, x2);
+          let xRight = Math.max(x1, x2);
+          if (xRight - xLeft < 16 * hR) {
+            const xCenter = (x1 + x2) / 2;
+            xLeft = xCenter - 16 * hR;
+            xRight = xCenter + 16 * hR;
+          }
+          const xMid = (xLeft + xRight) / 2;
+          const yTop = Math.min(y1, y2);
+          const yBot = Math.max(y1, y2);
+
+          if (fillAlpha > 0 && yBot > yTop) {
+            ctx.fillStyle = colorToRgba(badgeCol, fillAlpha);
+            ctx.fillRect(xLeft, yTop, xRight - xLeft, yBot - yTop);
+          }
+
+          ctx.strokeStyle = item.isPreview ? colorToRgba(lineCol, 0.85) : lineCol;
+          ctx.lineWidth = lw;
+          applyDash(ctx, d.lineStyle ?? 'solid', hR);
+          ctx.beginPath();
+          ctx.moveTo(xLeft, y1);
+          ctx.lineTo(xRight, y1);
+          ctx.moveTo(xLeft, y2);
+          ctx.lineTo(xRight, y2);
+          ctx.stroke();
+
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(xMid, y1);
+          ctx.lineTo(xMid, y2);
+          ctx.stroke();
+
+          if (Math.abs(y2 - y1) >= 6 * vR) {
+            const dir = y2 < y1 ? -1 : 1;
+            const headLen = Math.min(9 * hR, Math.abs(y2 - y1) * 0.45);
+            const headHalfW = headLen * 0.72;
+            ctx.beginPath();
+            ctx.moveTo(xMid - headHalfW, y2 - dir * headLen);
+            ctx.lineTo(xMid, y2);
+            ctx.lineTo(xMid + headHalfW, y2 - dir * headLen);
+            ctx.stroke();
+          }
+
+          if (!item.isPreview) {
+            ctx.fillStyle = isLight ? '#ffffff' : '#0f141e';
+            ctx.strokeStyle = badgeCol;
+            ctx.lineWidth = 1.8 * hR;
+            for (const [cx, cy] of [
+              [x1, y1],
+              [x2, y2],
+            ]) {
+              ctx.beginPath();
+              ctx.arc(cx, cy, 4 * hR, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            }
+          }
+
+          const diff = item.price2 - item.price1;
+          const pct = item.price1 !== 0 ? (diff / item.price1) * 100 : 0;
+          const label = `${formatRangeDiff(diff, item.price1)} (${pct > 0 ? '+' : ''}${pct.toFixed(2)}%)`;
+          const fontSize = d.fontSize ?? 12;
+          ctx.font = `600 ${Math.round(fontSize * vR)}px Inter, -apple-system, sans-serif`;
+          const tw = ctx.measureText(label).width;
+          const padX = 10 * hR;
+          const boxW = tw + padX * 2;
+          const boxH = Math.round((fontSize + 10) * vR);
+          const boxX = Math.max(4 * hR, Math.min(w - boxW - 4 * hR, xMid - boxW / 2));
+          const placeAbove = y2 <= y1;
+          const boxY = placeAbove ? Math.max(4 * vR, y2 - boxH - 8 * vR) : y2 + 8 * vR;
+
+          ctx.fillStyle = badgeCol;
+          drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 4 * hR);
+          ctx.fill();
+
+          ctx.fillStyle = badgeCol.toLowerCase() === '#ffffff' ? '#0f172a' : '#ffffff';
+          ctx.fillText(label, boxX + padX, boxY + boxH / 2 + Math.round(fontSize * 0.35 * vR));
         } else if (item.kind === 'text') {
           const label = d.text || 'Заметка';
           const fontSize = d.fontSize ?? 11;
@@ -349,14 +461,14 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
     if (y1 === null) return null;
 
     if (kind === 'hline') {
-      return { id, kind, x1: 0, y1, x2: 0, y2: y1, price1: d.p1, data: d, isPreview };
+      return { id, kind, x1: 0, y1, x2: 0, y2: y1, price1: d.p1, price2: d.p1, data: d, isPreview };
     }
 
     const x1 = this.timeToX(d.t1);
     if (x1 === null) return null;
 
     if (kind === 'ray' || kind === 'text' || kind === 'marker_up' || kind === 'marker_down') {
-      return { id, kind, x1, y1, x2: x1, y2: y1, price1: d.p1, data: d, isPreview };
+      return { id, kind, x1, y1, x2: x1, y2: y1, price1: d.p1, price2: d.p1, data: d, isPreview };
     }
 
     const t2 = d.t2 ?? d.t1;
@@ -365,7 +477,7 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
     const y2 = this._series.priceToCoordinate(p2);
     if (x2 === null || y2 === null) return null;
 
-    return { id, kind, x1, y1, x2, y2, price1: d.p1, data: d, isPreview };
+    return { id, kind, x1, y1, x2, y2, price1: d.p1, price2: p2, data: d, isPreview };
   }
 
   computeRenderItems(): RenderDrawing[] {
@@ -432,6 +544,28 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
         const minY = Math.min(it.y1, it.y2) - 6;
         const maxY = Math.max(it.y1, it.y2) + 6;
         if (x >= minX && x <= maxX && y >= minY && y <= maxY) {
+          return { id: it.id, kind: it.kind, handle: 'body' };
+        }
+      } else if (it.kind === 'price_range') {
+        if (Math.hypot(x - it.x1, y - it.y1) <= 10) {
+          return { id: it.id, kind: it.kind, handle: 'p1' };
+        }
+        if (Math.hypot(x - it.x2, y - it.y2) <= 10) {
+          return { id: it.id, kind: it.kind, handle: 'p2' };
+        }
+        let minX = Math.min(it.x1, it.x2);
+        let maxX = Math.max(it.x1, it.x2);
+        if (maxX - minX < 16) {
+          const midX = (it.x1 + it.x2) / 2;
+          minX = midX - 16;
+          maxX = midX + 16;
+        }
+        const xMid = (minX + maxX) / 2;
+        const minY = Math.min(it.y1, it.y2) - 6;
+        const maxY = Math.max(it.y1, it.y2) + 6;
+        const badgeCenterY = it.y2 <= it.y1 ? it.y2 - 18 : it.y2 + 18;
+        const inBadge = Math.abs(x - xMid) <= 85 && Math.abs(y - badgeCenterY) <= 16;
+        if ((x >= minX - 6 && x <= maxX + 6 && y >= minY && y <= maxY) || inBadge) {
           return { id: it.id, kind: it.kind, handle: 'body' };
         }
       }

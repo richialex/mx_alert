@@ -75,7 +75,7 @@ class UpdateAlertRequest(BaseModel):
 
 
 class CreateDrawingRequest(BaseModel):
-    kind: Literal["hline", "ray", "trendline", "rect", "text", "marker_up", "marker_down"]
+    kind: Literal["hline", "ray", "trendline", "rect", "price_range", "text", "marker_up", "marker_down"]
     data: dict[str, Any]
 
 

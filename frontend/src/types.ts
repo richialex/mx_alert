@@ -1,7 +1,15 @@
 export type LayoutType = '1x1' | '2x1' | '2x2' | '3x2';
 export type PaneMode = 'single' | 'spread';
 export type ThemeMode = 'dark' | 'light';
-export type DrawingKind = 'hline' | 'ray' | 'trendline' | 'rect' | 'text' | 'marker_up' | 'marker_down';
+export type DrawingKind =
+  | 'hline'
+  | 'ray'
+  | 'trendline'
+  | 'rect'
+  | 'price_range'
+  | 'text'
+  | 'marker_up'
+  | 'marker_down';
 export type DrawingTool = 'cursor' | DrawingKind;
 
 export interface HealthInfo {

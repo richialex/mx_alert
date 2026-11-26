@@ -170,9 +170,25 @@ def test_api_workspace_snapshot_and_alerts(tmp_path: Path):
             json={"kind": "text", "data": {"t1": 1700000000, "p1": 102.0, "text": "Вход"}},
         )
         assert r_draw2.status_code == 200
-        assert len(client.get("/api/workspace").json()["drawings"]) == 2
+
+        r_range = client.post(
+            f"/api/panes/{pane_id}/drawings",
+            json={"kind": "price_range", "data": {"t1": 1700000000, "p1": 100.0, "t2": 1700003600, "p2": 105.5}},
+        )
+        assert r_range.status_code == 200
+        d_range = r_range.json()["drawing"]
+        assert d_range["kind"] == "price_range"
+        r_upd_range = client.put(
+            f"/api/drawings/{d_range['id']}",
+            json={"data": {"t1": 1700000000, "p1": 100.0, "t2": 1700003600, "p2": 106.2}},
+        )
+        assert r_upd_range.status_code == 200
+        assert r_upd_range.json()["drawing"]["data"]["p2"] == 106.2
+
+        assert len(client.get("/api/workspace").json()["drawings"]) == 3
 
         assert client.delete(f"/api/drawings/{d1['id']}").status_code == 200
+        assert client.delete(f"/api/drawings/{d_range['id']}").status_code == 200
         assert len(client.get("/api/workspace").json()["drawings"]) == 1
         assert client.delete(f"/api/panes/{pane_id}/drawings").json()["removed"] == 1
 

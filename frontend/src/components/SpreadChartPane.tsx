@@ -99,6 +99,7 @@ const KIND_LABELS: Record<DrawingKind, string> = {
   ray: 'Луч',
   trendline: 'Линия тренда',
   rect: 'Область',
+  price_range: 'Диапазон цен',
   text: 'Текст',
   marker_up: 'Значок ▲',
   marker_down: 'Значок ▼',
@@ -114,15 +115,34 @@ const TF_BUTTONS = [
   { label: '1D', sec: 86400 },
 ];
 
+const PriceRangeIcon = () => (
+  <svg
+    width="19"
+    height="19"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <line x1="4" y1="5" x2="20" y2="5" />
+    <line x1="4" y1="19" x2="20" y2="19" />
+    <line x1="12" y1="19" x2="12" y2="5" />
+    <polyline points="9 8 12 5 15 8" />
+  </svg>
+);
+
 const DRAWING_TOOLS: Array<{ id: DrawingTool; label: string; icon: React.ReactNode }> = [
-  { id: 'cursor', label: 'Курсор', icon: <MousePointer2 size={13} /> },
-  { id: 'hline', label: 'Горизонтальный уровень', icon: <Minus size={13} /> },
-  { id: 'ray', label: 'Горизонтальный луч', icon: <ArrowRight size={13} /> },
-  { id: 'trendline', label: 'Линия тренда', icon: <TrendingUp size={13} /> },
-  { id: 'rect', label: 'Область (прямоугольник)', icon: <Square size={13} /> },
-  { id: 'text', label: 'Текст', icon: <Type size={13} /> },
-  { id: 'marker_up', label: 'Значок вверх ▲', icon: <ArrowUp size={13} /> },
-  { id: 'marker_down', label: 'Значок вниз ▼', icon: <ArrowDown size={13} /> },
+  { id: 'cursor', label: 'Курсор', icon: <MousePointer2 size={19} /> },
+  { id: 'hline', label: 'Горизонтальный уровень', icon: <Minus size={19} /> },
+  { id: 'ray', label: 'Горизонтальный луч', icon: <ArrowRight size={19} /> },
+  { id: 'trendline', label: 'Линия тренда', icon: <TrendingUp size={19} /> },
+  { id: 'rect', label: 'Область (прямоугольник)', icon: <Square size={19} /> },
+  { id: 'price_range', label: 'Диапазон цен (измерение)', icon: <PriceRangeIcon /> },
+  { id: 'text', label: 'Текст', icon: <Type size={19} /> },
+  { id: 'marker_up', label: 'Значок вверх ▲', icon: <ArrowUp size={19} /> },
+  { id: 'marker_down', label: 'Значок вниз ▼', icon: <ArrowDown size={19} /> },
 ];
 
 function formatLevel(
@@ -458,7 +478,7 @@ export const SpreadChartPane: React.FC<Props> = ({
         return;
       }
 
-      // Two-click tools: trendline, rect
+      // Two-click tools: trendline, rect, price_range
       if (!pendingAnchorRef.current) {
         pendingAnchorRef.current = { t1: coords.time, p1: coords.price };
         drawingsPrimitiveRef.current?.setPreview({
@@ -482,7 +502,7 @@ export const SpreadChartPane: React.FC<Props> = ({
     const handleMouseMoveHoverAndPreview = (e: MouseEvent) => {
       const tool = activeToolRef.current;
       const anchor = pendingAnchorRef.current;
-      if (anchor && (tool === 'trendline' || tool === 'rect')) {
+      if (anchor && (tool === 'trendline' || tool === 'rect' || tool === 'price_range')) {
         const coords = getChartCoords(e.clientX, e.clientY, true);
         if (coords && coords.time !== null) {
           drawingsPrimitiveRef.current?.setPreview({
@@ -1166,7 +1186,7 @@ export const SpreadChartPane: React.FC<Props> = ({
                 : 'Магнит к OHLC свечей ВЫКЛ (кроме алертов)'
             }
           >
-            <Magnet size={13} />
+            <Magnet size={19} />
           </button>
           {drawings.length > 0 && (
             <button
@@ -1175,7 +1195,7 @@ export const SpreadChartPane: React.FC<Props> = ({
               onClick={() => onClearDrawings(pane.id)}
               title={`Удалить все рисунки (${drawings.length})`}
             >
-              <Trash2 size={13} />
+              <Trash2 size={19} />
             </button>
           )}
         </aside>
