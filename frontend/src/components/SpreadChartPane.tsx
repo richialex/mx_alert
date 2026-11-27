@@ -295,6 +295,7 @@ export const SpreadChartPane: React.FC<Props> = ({
     }
   });
   const [customLots1Input, setCustomLots1Input] = useState<string | null>(null);
+  const [lotInputFocused, setLotInputFocused] = useState(false);
   const [pendingText, setPendingText] = useState<PendingTextState | null>(null);
   const [hoverCursor, setHoverCursor] = useState<'default' | 'crosshair' | 'move' | 'ns-resize'>('default');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -1833,39 +1834,54 @@ export const SpreadChartPane: React.FC<Props> = ({
             >
               {cfg.instrument1}
             </span>
-            <input
-              type="number"
-              min={1}
-              step={1}
-              className="pos-lot-input"
-              value={customLots1Input ?? String(minPos.lots1)}
-              onChange={(e) => setCustomLots1Input(e.target.value)}
-              aria-label={`Лоты ${cfg.instrument1}`}
-            />
-            <button
-              type="button"
-              className="pos-mult-btn"
-              onClick={() => {
-                const currentLots =
-                  Number.isFinite(parsedLots1) && parsedLots1 >= 1 ? Math.round(parsedLots1) : minPos.lots1;
-                setCustomLots1Input(String(currentLots * 2));
-              }}
-              title="Умножить текущий лот на 2"
-            >
-              ×2
-            </button>
-            <button
-              type="button"
-              className="pos-mult-btn"
-              onClick={() => {
-                const currentLots =
-                  Number.isFinite(parsedLots1) && parsedLots1 >= 1 ? Math.round(parsedLots1) : minPos.lots1;
-                setCustomLots1Input(String(currentLots * 5));
-              }}
-              title="Умножить текущий лот на 5"
-            >
-              ×5
-            </button>
+            <span className="pos-lot-input-wrap">
+              <input
+                type="number"
+                min={1}
+                step={1}
+                className="pos-lot-input"
+                value={customLots1Input ?? String(minPos.lots1)}
+                onFocus={() => setLotInputFocused(true)}
+                onBlur={() => setLotInputFocused(false)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === 'Escape') {
+                    e.currentTarget.blur();
+                  }
+                }}
+                onChange={(e) => setCustomLots1Input(e.target.value)}
+                aria-label={`Лоты ${cfg.instrument1}`}
+              />
+              {lotInputFocused && (
+                <span className="pos-mult-popover">
+                  <button
+                    type="button"
+                    className="pos-mult-btn"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      const currentLots =
+                        Number.isFinite(parsedLots1) && parsedLots1 >= 1 ? Math.round(parsedLots1) : minPos.lots1;
+                      setCustomLots1Input(String(currentLots * 2));
+                    }}
+                    title="Умножить текущий лот на 2"
+                  >
+                    ×2
+                  </button>
+                  <button
+                    type="button"
+                    className="pos-mult-btn"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      const currentLots =
+                        Number.isFinite(parsedLots1) && parsedLots1 >= 1 ? Math.round(parsedLots1) : minPos.lots1;
+                      setCustomLots1Input(String(currentLots * 5));
+                    }}
+                    title="Умножить текущий лот на 5"
+                  >
+                    ×5
+                  </button>
+                </span>
+              )}
+            </span>
             <span className="pos-arrow">→</span>
             <span
               className="pos-leg-label"
@@ -1880,14 +1896,10 @@ export const SpreadChartPane: React.FC<Props> = ({
             <strong className="pos-lot-val2">{activeCalc ? activeCalc.lots2 : '—'}</strong>
             <span>лот</span>
             {activeCalc && (
-              <>
-                <span className="pos-money">
-                  · {formatRub(activeCalc.cost1)} / {formatRub(activeCalc.cost2)}
-                </span>
-                <span className={`pos-diff-badge ${activeCalc.withinOnePct ? 'ok' : 'warn'}`}>
-                  {formatSignedRub(activeCalc.diffRub)} ({formatSignedPct(activeCalc.diffPct)})
-                </span>
-              </>
+              <span className="pos-money">
+                · {formatRub(activeCalc.cost1)} / {formatRub(activeCalc.cost2)} ({formatSignedRub(activeCalc.diffRub)},{' '}
+                {formatSignedPct(activeCalc.diffPct)})
+              </span>
             )}
           </div>
         </div>
