@@ -17,6 +17,7 @@ from .spread_engine import (
     compute_spread_snapshot,
     extract_pane_tick,
 )
+from .funding import FundingMonitor
 from .lot_sizes import InstrumentRegistry
 from .telegram_bot import TelegramNotifier
 
@@ -51,12 +52,17 @@ class SpreadHub:
         notifier: TelegramNotifier,
         candle_cache: CandleCache | None = None,
         lot_registry: InstrumentRegistry | None = None,
+        funding_monitor: FundingMonitor | None = None,
     ) -> None:
         self._db = db
         self._provider = provider
         self._notifier = notifier
         self._candle_cache = candle_cache
         self._lot_registry = lot_registry or InstrumentRegistry(enable_network=(provider.name != "mock"))
+        self._funding_monitor = funding_monitor or FundingMonitor(
+            self._lot_registry,
+            enable_network=(provider.name != "mock"),
+        )
 
         self._bars: dict[tuple[str, int], list[Bar]] = {}
         self._dirty_bars: dict[tuple[str, int], dict[int, Bar]] = defaultdict(dict)
@@ -72,6 +78,7 @@ class SpreadHub:
         self._warmup_task: asyncio.Task[None] | None = None
         self._flush_task: asyncio.Task[None] | None = None
         self._cache_flush_task: asyncio.Task[None] | None = None
+        self._funding_task: asyncio.Task[None] | None = None
         self._closed = False
 
     @property
@@ -86,8 +93,39 @@ class SpreadHub:
         self._closed = False
         self._flush_task = asyncio.create_task(self._flush_loop())
         self._warmup_task = asyncio.create_task(self._warmup_panes())
+        self._funding_task = asyncio.create_task(self._funding_loop())
         if self._candle_cache is not None:
             self._cache_flush_task = asyncio.create_task(self._cache_flush_loop())
+
+    async def _funding_loop(self) -> None:
+        while not self._closed:
+            await asyncio.sleep(60.0)
+            if self._closed:
+                break
+            try:
+                panes = self._db.get_all_panes()
+                perp_symbols: set[str] = set()
+                for p in panes:
+                    cfg = SpreadConfig.from_dict(p.config)
+                    if self._lot_registry.resolve(cfg.instrument1).is_perpetual:
+                        perp_symbols.add(cfg.instrument1)
+                    if cfg.mode != "single" and self._lot_registry.resolve(cfg.instrument2).is_perpetual:
+                        perp_symbols.add(cfg.instrument2)
+                if not perp_symbols:
+                    continue
+                updated_secids = await self._funding_monitor.refresh_symbols(perp_symbols)
+                if updated_secids:
+                    async with self._lock:
+                        for p in panes:
+                            cfg = SpreadConfig.from_dict(p.config)
+                            s1 = self._lot_registry.resolve(cfg.instrument1).secid.upper()
+                            s2 = self._lot_registry.resolve(cfg.instrument2).secid.upper() if cfg.mode != "single" else ""
+                            if s1 in updated_secids or s2 in updated_secids:
+                                self._dirty_panes.add(p.id)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug("Funding refresh loop error: %s", exc)
 
     async def _warmup_panes(self) -> None:
         await self._lot_registry.refresh_all()
@@ -103,7 +141,7 @@ class SpreadHub:
 
     async def shutdown(self) -> None:
         self._closed = True
-        for task in (self._warmup_task, self._flush_task, self._cache_flush_task):
+        for task in (self._warmup_task, self._flush_task, self._cache_flush_task, self._funding_task):
             if task is not None:
                 task.cancel()
                 try:
@@ -111,6 +149,7 @@ class SpreadHub:
                 except asyncio.CancelledError:
                     pass
         await self._flush_dirty_bars_to_cache()
+        await self._funding_monitor.close()
         await self._provider.close()
         await self._notifier.close()
 
@@ -264,6 +303,14 @@ class SpreadHub:
             if cfg.mode != "single":
                 await self._lot_registry.ensure_symbol(cfg.instrument2)
 
+            perp_syms: list[str] = []
+            if self._lot_registry.resolve(cfg.instrument1).is_perpetual:
+                perp_syms.append(cfg.instrument1)
+            if cfg.mode != "single" and self._lot_registry.resolve(cfg.instrument2).is_perpetual:
+                perp_syms.append(cfg.instrument2)
+            if perp_syms:
+                await self._funding_monitor.ensure_initial(perp_syms)
+
             fetched: list[tuple[tuple[str, int], list[Bar], bool]] = []
             for sym, tf, is_new in to_fetch:
                 bars = await self._load_stream_history(sym, tf, bars_count=bars_count)
@@ -310,11 +357,17 @@ class SpreadHub:
         cfg = SpreadConfig.from_dict(pane.config)
         b1 = self._bars.get((cfg.instrument1.strip().upper(), cfg.base_tf_sec), [])
         if cfg.mode == "single":
-            snapshot = compute_single_snapshot(b1, cfg)
+            funding = self._funding_monitor.build_pane_funding(cfg, b1[-1].close if b1 else None, None)
+            snapshot = compute_single_snapshot(b1, cfg, funding=funding)
         else:
             b2 = self._bars.get((cfg.instrument2.strip().upper(), cfg.base_tf_sec), [])
             m1 = self._lot_registry.resolve(cfg.instrument1)
             m2 = self._lot_registry.resolve(cfg.instrument2)
+            funding = self._funding_monitor.build_pane_funding(
+                cfg,
+                b1[-1].close if b1 else None,
+                b2[-1].close if b2 else None,
+            )
             snapshot = compute_spread_snapshot(
                 b1,
                 b2,
@@ -325,6 +378,7 @@ class SpreadHub:
                 value_mult2=m2.value_multiplier,
                 market1=m1.market_type,
                 market2=m2.market_type,
+                funding=funding,
             )
         self._snapshots[pane.id] = snapshot
         return snapshot

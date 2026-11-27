@@ -278,6 +278,7 @@ def compute_single_snapshot(
     bars: list[Bar],
     cfg: SpreadConfig,
     max_output_bars: int = 2000,
+    funding: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Snapshot for a single ticker OHLC chart (no spread math or MTF overlays)."""
     ordered = sorted(bars, key=lambda b: b.time)
@@ -307,6 +308,7 @@ def compute_single_snapshot(
         "lastBarHigh": last_candle["high"] if last_candle else None,
         "transitions": [],
         "legs": None,
+        "funding": funding or [],
     }
 
 
@@ -321,6 +323,7 @@ def compute_spread_snapshot(
     value_mult2: float | None = None,
     market1: str = "stock",
     market2: str = "stock",
+    funding: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Exact 1-to-1 Python port of spread_mtf.md."""
     aligned = align_pair_bars(bars1, bars2)
@@ -337,6 +340,7 @@ def compute_spread_snapshot(
             "lastBarHigh": None,
             "transitions": [],
             "legs": None,
+            "funding": funding or [],
         }
 
     st11 = _TfStatsState(cfg.tf1_sec, cfg.len1)
@@ -589,6 +593,7 @@ def compute_spread_snapshot(
         "lastBarHigh": last_candle["high"] if last_candle else None,
         "transitions": last_transitions,
         "legs": legs_info,
+        "funding": funding or [],
     }
 
 
@@ -627,4 +632,5 @@ def extract_pane_tick(snapshot: dict[str, Any]) -> dict[str, Any]:
         "table": snapshot.get("table"),
         "lastPrice": snapshot.get("lastPrice"),
         "legs": snapshot.get("legs"),
+        "funding": snapshot.get("funding") or [],
     }

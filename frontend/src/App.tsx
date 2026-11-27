@@ -14,6 +14,7 @@ import {
   DrawingData,
   DrawingInfo,
   DrawingKind,
+  FundingItem,
   HealthInfo,
   HtfCandle,
   InfoTableData,
@@ -39,6 +40,7 @@ interface PaneTickPayload {
   table: InfoTableData | null;
   lastPrice: number | null;
   legs?: SpreadLegsInfo | null;
+  funding?: FundingItem[];
 }
 
 function buildVisibleSlots(
@@ -120,6 +122,7 @@ function mergePaneTick(prev: SpreadSnapshot | undefined, tick: PaneTickPayload):
     table: tick.table ?? prev.table,
     lastPrice: tick.lastPrice ?? prev.lastPrice,
     legs: tick.legs !== undefined ? tick.legs : prev.legs,
+    funding: tick.funding !== undefined ? tick.funding : prev.funding,
   };
 }
 

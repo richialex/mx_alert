@@ -57,6 +57,7 @@ import {
   formatRub,
   formatSignedPct,
   formatSignedRub,
+  formatSignedRubExact,
 } from '../positionCalc';
 
 interface Props {
@@ -296,6 +297,8 @@ export const SpreadChartPane: React.FC<Props> = ({
   });
   const [customLots1Input, setCustomLots1Input] = useState<string | null>(null);
   const [lotInputFocused, setLotInputFocused] = useState(false);
+  const [hoveredFundingSym, setHoveredFundingSym] = useState<string | null>(null);
+  const [pinnedFundingSym, setPinnedFundingSym] = useState<string | null>(null);
   const [pendingText, setPendingText] = useState<PendingTextState | null>(null);
   const [hoverCursor, setHoverCursor] = useState<'default' | 'crosshair' | 'move' | 'ns-resize'>('default');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -351,7 +354,20 @@ export const SpreadChartPane: React.FC<Props> = ({
 
   useEffect(() => {
     setCustomLots1Input(null);
+    setPinnedFundingSym(null);
+    setHoveredFundingSym(null);
   }, [cfg.mode, cfg.instrument1, cfg.instrument2]);
+
+  useEffect(() => {
+    if (!pinnedFundingSym) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest('.funding-overlay')) return;
+      setPinnedFundingSym(null);
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [pinnedFundingSym]);
 
   // Clear preview if tool is switched back to cursor
   useEffect(() => {
@@ -1965,6 +1981,98 @@ export const SpreadChartPane: React.FC<Props> = ({
             }}
           />
           {renderRuler()}
+
+          {snapshot?.funding && snapshot.funding.length > 0 && (
+            <div className="funding-overlay">
+              {snapshot.funding.map((f) => {
+                const primaryClean = Math.abs(f.primaryRubPerLot) < 1e-6 ? 0 : f.primaryRubPerLot;
+                const longRub = Math.abs(primaryClean) < 1e-6 ? 0 : -primaryClean;
+                const shortRub = primaryClean;
+                const isCardOpen = hoveredFundingSym === f.symbol || pinnedFundingSym === f.symbol;
+                const userLots = !isSingle
+                  ? f.legIndex === 1
+                    ? activeCalc?.lots1 ?? minPos?.lots1 ?? 1
+                    : activeCalc?.lots2 ?? minPos?.lots2 ?? 1
+                  : 1;
+                return (
+                  <div
+                    key={`${f.legIndex}-${f.symbol}`}
+                    className="funding-item-wrap"
+                    onMouseEnter={() => setHoveredFundingSym(f.symbol)}
+                    onMouseLeave={() => setHoveredFundingSym((prev) => (prev === f.symbol ? null : prev))}
+                  >
+                    <button
+                      type="button"
+                      className={`funding-pill ${isCardOpen ? 'open' : ''}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPinnedFundingSym((prev) => (prev === f.symbol ? null : f.symbol));
+                      }}
+                    >
+                      <span className="funding-pill-label">
+                        Фандинг <strong>{f.symbol}</strong> ({f.isForecastActive ? 'прогноз 18:50 мск' : '18:50 мск'}):
+                      </span>{' '}
+                      <span className="funding-pill-val">
+                        {formatSignedRubExact(primaryClean)}/лот ({formatSignedPct(f.primaryPct)})
+                      </span>{' '}
+                      ·{' '}
+                      <span className={longRub > 0 ? 'fund-pos' : longRub < 0 ? 'fund-neg' : ''}>
+                        Лонг {formatSignedRubExact(longRub)}
+                      </span>{' '}
+                      /{' '}
+                      <span className={shortRub > 0 ? 'fund-pos' : shortRub < 0 ? 'fund-neg' : ''}>
+                        Шорт {formatSignedRubExact(shortRub)}
+                      </span>
+                    </button>
+
+                    {isCardOpen && (
+                      <div className="funding-card" onClick={(e) => e.stopPropagation()}>
+                        <div className="funding-card-row funding-card-volume">
+                          <span>На ваш объём ({userLots} лот):</span>
+                          <span>
+                            <strong className={longRub > 0 ? 'fund-pos' : longRub < 0 ? 'fund-neg' : ''}>
+                              Лонг {formatSignedRubExact(longRub * userLots)}
+                            </strong>{' '}
+                            /{' '}
+                            <strong className={shortRub > 0 ? 'fund-pos' : shortRub < 0 ? 'fund-neg' : ''}>
+                              Шорт {formatSignedRubExact(shortRub * userLots)}
+                            </strong>
+                          </span>
+                        </div>
+                        <div className="funding-card-row">
+                          <span>Прогноз сегодня (18:50):</span>
+                          <span>
+                            {f.forecastRubPerLot !== null
+                              ? `${formatSignedRubExact(f.forecastRubPerLot)}/лот (${f.forecastMinutes} из 520 мин)`
+                              : 'вне дневной сессии / нет спота'}
+                          </span>
+                        </div>
+                        <div className="funding-card-row">
+                          <span>Прошлый клиринг (18:50):</span>
+                          <span>
+                            {f.settledRubPerLot !== null
+                              ? `${formatSignedRubExact(f.settledRubPerLot)}/лот${f.settledDate ? ` (${f.settledDate})` : ''}`
+                              : 'н/д'}
+                          </span>
+                        </div>
+                        {f.totalDays10d > 0 && f.avg10dRubPerLot !== null && (
+                          <div className="funding-card-row">
+                            <span>Средний за {f.totalDays10d} дн.:</span>
+                            <span>
+                              {formatSignedRubExact(f.avg10dRubPerLot)}/лот (+: {f.posDays10d} / −: {f.negDays10d} дн.)
+                            </span>
+                          </div>
+                        )}
+                        <div className="funding-card-hint">
+                          Начисление/списание 1 раз в сутки в вечерний клиринг 18:50 мск
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           {pendingText && (
             <div

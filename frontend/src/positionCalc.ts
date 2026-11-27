@@ -88,3 +88,14 @@ export function formatSignedPct(val: number): string {
   const sign = val > 0 ? '+' : val < 0 ? '-' : '';
   return `${sign}${Math.abs(val).toFixed(2)}%`;
 }
+
+export function formatSignedRubExact(val: number): string {
+  const clean = Math.abs(val) < 1e-6 ? 0 : val;
+  const abs = Math.abs(clean);
+  const formatted = abs.toLocaleString('ru-RU', {
+    minimumFractionDigits: abs >= 1000 ? 1 : 2,
+    maximumFractionDigits: 2,
+  });
+  const sign = clean > 0 ? '+' : clean < 0 ? '−' : '';
+  return `${sign}${formatted} ₽`;
+}

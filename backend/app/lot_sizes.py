@@ -93,8 +93,12 @@ DEFAULT_FUTURES_SEED: list[tuple[str, str, int, float, str, float]] = [
     ("CNYRUBF", "CNYRUBF", 1000, 1000.0, "Вечный фьючерс CNY/RUB", 16000000.0),
     ("USDRUBF", "USDRUBF", 1000, 1000.0, "Вечный фьючерс USD/RUB", 850000.0),
     ("EURRUBF", "EURRUBF", 1000, 1000.0, "Вечный фьючерс EUR/RUB", 250000.0),
-    ("IMOEXF", "IMOEXF", 1, 10.0, "Вечный фьючерс Индекс МосБиржи", 500000.0),
+    ("IMOEXF", "IMOEXF", 10, 10.0, "Вечный фьючерс Индекс МосБиржи", 500000.0),
     ("GLDRUBF", "GLDRUBF", 1, 1.0, "Вечный фьючерс Золото", 400000.0),
+    ("SLVRUBF", "SLVRUBF", 100, 100.0, "Вечный фьючерс Серебро", 200000.0),
+    ("SBERF", "SBERF", 100, 100.0, "Вечный фьючерс Сбербанк", 300000.0),
+    ("GAZPF", "GAZPF", 100, 100.0, "Вечный фьючерс Газпром", 250000.0),
+    ("RGBIF", "RGBIF", 100, 100.0, "Вечный фьючерс RGBI", 150000.0),
     ("CNY-12.26", "CRZ6", 1000, 1000.0, "Фьючерсный контракт CNY-12.26", 30000000.0),
     ("CNY-3.27", "CRH7", 1000, 1000.0, "Фьючерсный контракт CNY-3.27", 500000.0),
     ("SI-12.26", "SiZ6", 1000, 1.0, "Фьючерсный контракт Si-12.26", 8700000.0),
@@ -131,6 +135,7 @@ class InstrumentMeta:
     lot_size: int
     value_multiplier: float
     open_interest: float = 0.0
+    is_perpetual: bool = False
 
 
 def _split_board_prefix(raw: str) -> tuple[str | None, str]:
@@ -145,11 +150,19 @@ def _split_board_prefix(raw: str) -> tuple[str | None, str]:
 
 
 def _looks_like_futures(code_up: str) -> bool:
-    if code_up.endswith(("RUBF", "IMOEXF", "GLDRUBF")):
+    if code_up.endswith(("RUBF", "IMOEXF", "GLDRUBF", "SBERF", "GAZPF", "RGBIF", "USDF")):
         return True
     if _FUTURES_DOT_RE.match(code_up):
         return True
     return False
+
+
+def _is_perpetual_future(secid_up: str, short_up: str, last_trade: str = "") -> bool:
+    if last_trade >= "2090-01-01":
+        return True
+    return (secid_up == short_up and secid_up.endswith("F") and "-" not in secid_up) or secid_up.endswith(
+        ("RUBF", "IMOEXF", "GLDRUBF", "SBERF", "GAZPF", "RGBIF", "USDF")
+    )
 
 
 class InstrumentRegistry:
@@ -197,6 +210,7 @@ class InstrumentRegistry:
 
         for sym, secid, lot_vol, val_mult, name, oi in DEFAULT_FUTURES_SEED:
             sym_up = sym.upper()
+            secid_up = secid.upper()
             meta = InstrumentMeta(
                 symbol=sym_up,
                 secid=secid,
@@ -207,6 +221,7 @@ class InstrumentRegistry:
                 lot_size=lot_vol,
                 value_multiplier=val_mult,
                 open_interest=oi,
+                is_perpetual=_is_perpetual_future(secid_up, sym_up),
             )
             self._register(meta)
 
@@ -233,6 +248,7 @@ class InstrumentRegistry:
                 lot_size=1,
                 value_multiplier=1.0,
                 open_interest=0.0,
+                is_perpetual=_is_perpetual_future(code_up, code_up),
             )
 
         board = explicit_board or self._default_board
@@ -377,6 +393,7 @@ class InstrumentRegistry:
                                 lot_size=lot_vol,
                                 value_multiplier=val_mult,
                                 open_interest=oi,
+                                is_perpetual=_is_perpetual_future(secid_exact.upper(), short_up, last_trade),
                             )
                         )
                 self._board_loaded.add(clean_board)

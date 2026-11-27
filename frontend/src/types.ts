@@ -200,6 +200,23 @@ export interface InstrumentOption {
   lotSize: number;
 }
 
+export interface FundingItem {
+  symbol: string;
+  legIndex: 1 | 2;
+  lotSize: number;
+  isForecastActive: boolean;
+  primaryRubPerLot: number;
+  primaryPct: number;
+  forecastRubPerLot: number | null;
+  forecastMinutes: number;
+  settledRubPerLot: number | null;
+  settledDate: string | null;
+  avg10dRubPerLot: number | null;
+  posDays10d: number;
+  negDays10d: number;
+  totalDays10d: number;
+}
+
 export interface SpreadSnapshot {
   candles: OhlcPoint[];
   bbMain: {
@@ -222,6 +239,7 @@ export interface SpreadSnapshot {
   lastPrice: number | null;
   transitions: Array<{ direction: 'up' | 'down'; level: number }>;
   legs?: SpreadLegsInfo | null;
+  funding?: FundingItem[];
 }
 
 export interface WorkspaceResponse {

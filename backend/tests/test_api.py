@@ -791,3 +791,65 @@ def test_futures_spread_and_instrument_search(tmp_path: Path):
     m_short = alor._registry.resolve("CRZ6")
     assert m_dot.alor_code == "CNY-12.26" and m_dot.board == "RFUD"
     assert m_short.alor_code == "CNY-12.26" and m_short.board == "RFUD"
+
+
+def test_perpetual_funding_calculation_and_snapshot(tmp_path: Path):
+    from app.funding import apply_moex_swap_caps
+
+    # Verify MOEX K1/K2 SwapRate capping math
+    assert abs(apply_moex_swap_caps(0.00473, 12.287, 0.0, 0.0035) - 0.00473) < 1e-9
+    assert apply_moex_swap_caps(0.02, 289.0, 0.0001, 0.0015) == 0.0  # within K1 dead-zone (0.0289)
+    assert abs(apply_moex_swap_caps(0.20, 12.0, 0.0, 0.0035) - (12.0 * 0.0035)) < 1e-9  # capped at K2
+
+    settings = Settings(
+        data_provider="mock",
+        dev_auth_bypass=True,
+        allowed_telegram_ids="",
+        telegram_bot_token="",
+        simulate_live_ticks=False,
+        db_path=str(tmp_path / "funding.db"),
+        session_secret="test-secret",
+    )
+    provider = MoexIssProvider(simulate_live=False, force_mock=True)
+    app = create_app(settings_override=settings, provider_override=provider)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/dev", json={"username": "alex", "telegram_id": 555777}).status_code == 200
+
+        # Futures spread with CNYRUBF includes funding item
+        r_fut = client.post(
+            "/api/panes",
+            json={
+                "mode": "spread",
+                "instrument1": "CNY-12.26",
+                "instrument2": "CNYRUBF",
+                "multiplier": 100.0,
+                "spread_type": "Divide",
+                "base_tf_sec": 60,
+            },
+        )
+        assert r_fut.status_code == 200
+        fut_snap = r_fut.json()["snapshot"]
+        assert len(fut_snap["funding"]) == 1
+        f = fut_snap["funding"][0]
+        assert f["symbol"] == "CNYRUBF"
+        assert f["legIndex"] == 2
+        assert f["lotSize"] == 1000
+        assert f["settledRubPerLot"] == 4.69
+        assert f["totalDays10d"] == 10
+        assert f["avg10dRubPerLot"] > 0
+
+        # Stock spread has no funding overlay
+        r_stk = client.post(
+            "/api/panes",
+            json={
+                "mode": "spread",
+                "instrument1": "TATN",
+                "instrument2": "TATNP",
+                "multiplier": 100.0,
+                "spread_type": "Divide",
+                "base_tf_sec": 60,
+            },
+        )
+        assert r_stk.status_code == 200
+        assert r_stk.json()["snapshot"]["funding"] == []

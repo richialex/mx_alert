@@ -603,6 +603,112 @@ body,
   white-space: nowrap;
 }
 
+/* Perpetual Futures Funding Overlay (top-left of chart canvas) */
+.funding-overlay {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  max-width: calc(100% - 76px);
+  pointer-events: none;
+}
+
+.funding-item-wrap {
+  position: relative;
+  pointer-events: auto;
+  max-width: 100%;
+}
+
+.funding-pill {
+  border: 1px solid var(--table-border);
+  background: var(--table-bg);
+  color: var(--text-main);
+  backdrop-filter: blur(5px);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 11px;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+}
+
+.funding-pill:hover,
+.funding-pill.open {
+  border-color: var(--accent);
+}
+
+.funding-pill-label {
+  color: var(--text-muted);
+}
+
+.funding-pill-label strong {
+  color: var(--text-main);
+}
+
+.funding-pill-val {
+  font-weight: 600;
+}
+
+.fund-pos {
+  color: var(--green);
+  font-weight: 600;
+}
+
+.fund-neg {
+  color: var(--red);
+  font-weight: 600;
+}
+
+.funding-card {
+  margin-top: 4px;
+  min-width: 280px;
+  max-width: min(370px, calc(100vw - 80px));
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.funding-card-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--text-muted);
+}
+
+.funding-card-row span:last-child {
+  color: var(--text-main);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.funding-card-volume {
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.funding-card-hint {
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
 .alert-pill-wrap {
   position: relative;
 }
