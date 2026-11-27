@@ -1841,16 +1841,24 @@ export const SpreadChartPane: React.FC<Props> = ({
             <button
               type="button"
               className="pos-mult-btn"
-              onClick={() => setCustomLots1Input(String(minPos.lots1 * 2))}
-              title="2× от минимального входа"
+              onClick={() => {
+                const currentLots =
+                  Number.isFinite(parsedLots1) && parsedLots1 >= 1 ? Math.round(parsedLots1) : minPos.lots1;
+                setCustomLots1Input(String(currentLots * 2));
+              }}
+              title="Умножить текущий лот на 2"
             >
               ×2
             </button>
             <button
               type="button"
               className="pos-mult-btn"
-              onClick={() => setCustomLots1Input(String(minPos.lots1 * 5))}
-              title="5× от минимального входа"
+              onClick={() => {
+                const currentLots =
+                  Number.isFinite(parsedLots1) && parsedLots1 >= 1 ? Math.round(parsedLots1) : minPos.lots1;
+                setCustomLots1Input(String(currentLots * 5));
+              }}
+              title="Умножить текущий лот на 5"
             >
               ×5
             </button>
@@ -1861,7 +1869,7 @@ export const SpreadChartPane: React.FC<Props> = ({
             >
               {cfg.instrument2}:
             </span>
-            <strong>{activeCalc ? activeCalc.lots2 : '—'}</strong>
+            <strong className="pos-lot-val2">{activeCalc ? activeCalc.lots2 : '—'}</strong>
             <span>лот</span>
             {activeCalc && (
               <>

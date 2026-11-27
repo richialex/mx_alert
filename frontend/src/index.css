@@ -515,21 +515,46 @@ body,
 }
 
 .pos-lot-input {
-  width: 56px;
-  background: var(--bg-root);
-  color: var(--text-main);
-  border: 1px solid var(--border);
+  width: 58px;
+  background: rgba(56, 189, 248, 0.1);
+  color: var(--price-color);
+  border: 1px solid rgba(56, 189, 248, 0.45);
   border-radius: 4px;
   padding: 2px 5px;
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 700;
   text-align: right;
   font-variant-numeric: tabular-nums;
   outline: none;
 }
 
 .pos-lot-input:focus {
-  border-color: var(--accent);
+  border-color: var(--price-color);
+}
+
+:root[data-theme="light"] .pos-lot-input {
+  background: rgba(2, 132, 199, 0.08);
+  border-color: rgba(2, 132, 199, 0.4);
+}
+
+.pos-lot-val2 {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: var(--price-color);
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+:root[data-theme="light"] .pos-lot-val2 {
+  background: rgba(2, 132, 199, 0.1);
+  border-color: rgba(2, 132, 199, 0.35);
 }
 
 .pos-mult-btn {
