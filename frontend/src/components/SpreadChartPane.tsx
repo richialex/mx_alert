@@ -23,6 +23,7 @@ import {
   Minimize2,
   Minus,
   MousePointer2,
+  Scale,
   Settings,
   Square,
   Trash2,
@@ -50,6 +51,13 @@ import { SignalBgPrimitive } from '../primitives/SignalBgPrimitive';
 import { AlertStyleModal } from './AlertStyleModal';
 import { DrawingStyleModal } from './DrawingStyleModal';
 import { getAlertPreset, getDrawingPreset } from '../toolPresets';
+import {
+  calcPositionForLots1,
+  findMinBalancedPosition,
+  formatRub,
+  formatSignedPct,
+  formatSignedRub,
+} from '../positionCalc';
 
 interface Props {
   pane: PaneInfo;
@@ -278,6 +286,15 @@ export const SpreadChartPane: React.FC<Props> = ({
       return false;
     }
   });
+  const posBarStorageKey = `spread_mtf_pos_bar_${pane.id}`;
+  const [showPosBar, setShowPosBar] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(posBarStorageKey) !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [customLots1Input, setCustomLots1Input] = useState<string | null>(null);
   const [pendingText, setPendingText] = useState<PendingTextState | null>(null);
   const [hoverCursor, setHoverCursor] = useState<'default' | 'crosshair' | 'move' | 'ns-resize'>('default');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -319,9 +336,21 @@ export const SpreadChartPane: React.FC<Props> = ({
     }
   }, [lockStorageKey, drawingsLocked]);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(posBarStorageKey, showPosBar ? '1' : '0');
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [posBarStorageKey, showPosBar]);
+
   const cfg: SpreadConfig = pane.config;
   const isSingle = cfg.mode === 'single';
   const isLight = theme === 'light';
+
+  useEffect(() => {
+    setCustomLots1Input(null);
+  }, [cfg.mode, cfg.instrument1, cfg.instrument2]);
 
   // Clear preview if tool is switched back to cursor
   useEffect(() => {
@@ -1606,6 +1635,13 @@ export const SpreadChartPane: React.FC<Props> = ({
   }, [alerts, isLight]);
 
   const tbl = !isSingle ? snapshot?.table : null;
+  const legs = !isSingle ? snapshot?.legs ?? null : null;
+  const minPos = legs ? findMinBalancedPosition(legs.lotValue1, legs.lotValue2) : null;
+  const parsedLots1 = customLots1Input === null ? minPos?.lots1 ?? 1 : Number(customLots1Input);
+  const activeCalc =
+    legs && Number.isFinite(parsedLots1) && parsedLots1 >= 1
+      ? calcPositionForLots1(legs.lotValue1, legs.lotValue2, parsedLots1)
+      : null;
 
   const commitTextDrawing = () => {
     if (!pendingText) return;
@@ -1692,6 +1728,17 @@ export const SpreadChartPane: React.FC<Props> = ({
             ))}
           </div>
 
+          {!isSingle && (
+            <button
+              type="button"
+              className={`pane-icon-btn ${showPosBar ? 'pos-bar-active' : ''}`}
+              onClick={() => setShowPosBar((v) => !v)}
+              title={showPosBar ? 'Скрыть калькулятор позиции' : 'Показать калькулятор позиции'}
+            >
+              <Scale size={13} />
+            </button>
+          )}
+
           <div className="alert-pill-wrap">
             <button
               type="button"
@@ -1755,6 +1802,80 @@ export const SpreadChartPane: React.FC<Props> = ({
           </button>
         </div>
       </div>
+
+      {!isSingle && showPosBar && legs && minPos && (
+        <div className="pos-calc-bar">
+          <button
+            type="button"
+            className={`pos-min-chip ${minPos.foundUnderOnePct ? '' : 'warn'}`}
+            onClick={() => setCustomLots1Input(null)}
+            title={`Нажмите, чтобы подставить минимум (${minPos.lots1} лот ${cfg.instrument1} / ${minPos.lots2} лот ${cfg.instrument2}: ${formatRub(minPos.cost1)} vs ${formatRub(minPos.cost2)}, перекос ${formatSignedRub(minPos.diffRub)} / ${formatSignedPct(minPos.diffPct)})`}
+          >
+            <span>{minPos.foundUnderOnePct ? 'Мин <1%:' : 'Мин:'}</span>
+            <strong>
+              {minPos.lots1} / {minPos.lots2}
+            </strong>
+            <span>
+              лот · {formatRub(minPos.cost1)} ({formatSignedPct(minPos.diffPct)})
+            </span>
+          </button>
+
+          <span className="pos-calc-sep" />
+
+          <div className="pos-calc-entry">
+            <span
+              className="pos-leg-label"
+              title={`${cfg.instrument1}: ${legs.price1} ₽ × ${legs.lotSize1} шт = ${legs.lotValue1} ₽/лот`}
+            >
+              {cfg.instrument1}
+            </span>
+            <input
+              type="number"
+              min={1}
+              step={1}
+              className="pos-lot-input"
+              value={customLots1Input ?? String(minPos.lots1)}
+              onChange={(e) => setCustomLots1Input(e.target.value)}
+              aria-label={`Лоты ${cfg.instrument1}`}
+            />
+            <button
+              type="button"
+              className="pos-mult-btn"
+              onClick={() => setCustomLots1Input(String(minPos.lots1 * 2))}
+              title="2× от минимального входа"
+            >
+              ×2
+            </button>
+            <button
+              type="button"
+              className="pos-mult-btn"
+              onClick={() => setCustomLots1Input(String(minPos.lots1 * 5))}
+              title="5× от минимального входа"
+            >
+              ×5
+            </button>
+            <span className="pos-arrow">→</span>
+            <span
+              className="pos-leg-label"
+              title={`${cfg.instrument2}: ${legs.price2} ₽ × ${legs.lotSize2} шт = ${legs.lotValue2} ₽/лот`}
+            >
+              {cfg.instrument2}:
+            </span>
+            <strong>{activeCalc ? activeCalc.lots2 : '—'}</strong>
+            <span>лот</span>
+            {activeCalc && (
+              <>
+                <span className="pos-money">
+                  · {formatRub(activeCalc.cost1)} / {formatRub(activeCalc.cost2)}
+                </span>
+                <span className={`pos-diff-badge ${activeCalc.withinOnePct ? 'ok' : 'warn'}`}>
+                  {formatSignedRub(activeCalc.diffRub)} ({formatSignedPct(activeCalc.diffPct)})
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       <div className="pane-body">
         <aside className="draw-toolbar" title="Инструменты рисования (ЛКМ — перетащить, ПКМ — удалить)">

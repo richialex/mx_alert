@@ -86,7 +86,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deletePane: (paneId: string) =>
-    request<{ ok: boolean }>(`/api/panes/${paneId}`, {
+    request<{ ok: boolean; panes?: PaneInfo[] }>(`/api/panes/${paneId}`, {
       method: 'DELETE',
     }),
   updatePaneConfig: (paneId: string, config: Partial<SpreadConfig>) =>

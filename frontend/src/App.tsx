@@ -23,6 +23,7 @@ import {
   PaneInfo,
   PaneMode,
   SpreadConfig,
+  SpreadLegsInfo,
   SpreadSnapshot,
   ThemeMode,
   ToastItem,
@@ -37,6 +38,32 @@ interface PaneTickPayload {
   bgSignal: BgSignal | null;
   table: InfoTableData | null;
   lastPrice: number | null;
+  legs?: SpreadLegsInfo | null;
+}
+
+function buildVisibleSlots(
+  panes: PaneInfo[],
+  count: number,
+): Array<{ slotIndex: number; pane: PaneInfo | null }> {
+  const sorted = [...panes].sort((a, b) => a.slotIndex - b.slotIndex);
+  const bySlot = new Map<number, PaneInfo>();
+  const overflow: PaneInfo[] = [];
+  for (const p of sorted) {
+    if (p.slotIndex < count && !bySlot.has(p.slotIndex)) {
+      bySlot.set(p.slotIndex, p);
+    } else {
+      overflow.push(p);
+    }
+  }
+  let overflowIdx = 0;
+  return Array.from({ length: count }, (_, idx) => {
+    const direct = bySlot.get(idx);
+    if (direct) return { slotIndex: idx, pane: direct };
+    if (overflowIdx < overflow.length) {
+      return { slotIndex: idx, pane: overflow[overflowIdx++] };
+    }
+    return { slotIndex: idx, pane: null };
+  });
 }
 
 function upsertTimePoint<T extends { time: number }>(arr: T[], pt: T | undefined | null, maxLen = 2000): T[] {
@@ -92,6 +119,7 @@ function mergePaneTick(prev: SpreadSnapshot | undefined, tick: PaneTickPayload):
     bgSignals,
     table: tick.table ?? prev.table,
     lastPrice: tick.lastPrice ?? prev.lastPrice,
+    legs: tick.legs !== undefined ? tick.legs : prev.legs,
   };
 }
 
@@ -169,7 +197,9 @@ export function App() {
     setDrawings(ws.drawings ?? []);
 
     const visibleCount = LAYOUT_COUNTS[ws.user.layout] ?? 1;
-    const initialPanes = ws.panes.filter((p) => p.slotIndex < visibleCount);
+    const initialPanes = buildVisibleSlots(ws.panes, visibleCount)
+      .map((s) => s.pane)
+      .filter((p): p is PaneInfo => p !== null);
     await Promise.all(
       initialPanes.map(async (p) => {
         try {
@@ -203,12 +233,16 @@ export function App() {
     };
   }, [loadWorkspace]);
 
+  const slots = useMemo(
+    () => buildVisibleSlots(panes, LAYOUT_COUNTS[layout] ?? 1),
+    [panes, layout],
+  );
+
   // Fetch snapshots for newly exposed panes when switching layout up to 6
   useEffect(() => {
     if (!user || panes.length === 0) return;
-    const visibleCount = LAYOUT_COUNTS[layout] ?? 1;
-    for (const p of panes) {
-      if (p.slotIndex < visibleCount && !snapshots[p.id] && !inFlightPanesRef.current.has(p.id)) {
+    for (const { pane: p } of slots) {
+      if (p && !snapshots[p.id] && !inFlightPanesRef.current.has(p.id)) {
         inFlightPanesRef.current.add(p.id);
         api
           .getPaneSnapshot(p.id)
@@ -219,7 +253,7 @@ export function App() {
           });
       }
     }
-  }, [layout, panes, user, snapshots]);
+  }, [slots, panes.length, user, snapshots]);
 
   // WebSocket subscription while authenticated
   useEffect(() => {
@@ -328,9 +362,18 @@ export function App() {
   };
 
   const handleDeletePane = async (paneId: string) => {
-    await api.deletePane(paneId);
+    const res = await api.deletePane(paneId);
     setMaximizedPaneId((prev) => (prev === paneId ? null : prev));
-    setPanes((prev) => prev.filter((p) => p.id !== paneId));
+    if (res.panes) {
+      setPanes(res.panes);
+    } else {
+      setPanes((prev) =>
+        prev
+          .filter((p) => p.id !== paneId)
+          .sort((a, b) => a.slotIndex - b.slotIndex)
+          .map((p, idx) => ({ ...p, slotIndex: idx })),
+      );
+    }
     setAlerts((prev) => prev.filter((a) => a.paneId !== paneId));
     setDrawings((prev) => prev.filter((d) => d.paneId !== paneId));
     setSnapshots((prev) => {
@@ -401,18 +444,6 @@ export function App() {
     const res = await api.testTelegram();
     pushToast(res.ok ? 'Telegram тест OK' : 'Telegram ошибка', res.detail, res.ok ? 'info' : 'alert');
   };
-
-  const slots = useMemo(() => {
-    const count = LAYOUT_COUNTS[layout] ?? 1;
-    const bySlot = new Map<number, PaneInfo>();
-    for (const p of panes) {
-      bySlot.set(p.slotIndex, p);
-    }
-    return Array.from({ length: count }, (_, idx) => ({
-      slotIndex: idx,
-      pane: bySlot.get(idx) ?? null,
-    }));
-  }, [panes, layout]);
 
   const maximizedPane = useMemo(
     () => (maximizedPaneId ? panes.find((p) => p.id === maximizedPaneId) ?? null : null),

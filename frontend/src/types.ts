@@ -180,6 +180,15 @@ export interface InfoTableData {
   instrument2: string;
 }
 
+export interface SpreadLegsInfo {
+  price1: number;
+  lotSize1: number;
+  lotValue1: number;
+  price2: number;
+  lotSize2: number;
+  lotValue2: number;
+}
+
 export interface SpreadSnapshot {
   candles: OhlcPoint[];
   bbMain: {
@@ -201,6 +210,7 @@ export interface SpreadSnapshot {
   table: InfoTableData | null;
   lastPrice: number | null;
   transitions: Array<{ direction: 'up' | 'down'; level: number }>;
+  legs?: SpreadLegsInfo | null;
 }
 
 export interface WorkspaceResponse {

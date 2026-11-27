@@ -408,8 +408,20 @@ class Database:
             cur.execute("DELETE FROM drawings WHERE pane_id = ? AND user_id = ?", (pane_id, user_id))
             cur.execute("DELETE FROM alerts WHERE pane_id = ? AND user_id = ?", (pane_id, user_id))
             cur.execute("DELETE FROM panes WHERE id = ? AND user_id = ?", (pane_id, user_id))
+            deleted = cur.rowcount > 0
+            if deleted:
+                rows = cur.execute(
+                    "SELECT id, slot_index FROM panes WHERE user_id = ? ORDER BY slot_index ASC",
+                    (user_id,),
+                ).fetchall()
+                for new_idx, r in enumerate(rows):
+                    if int(r["slot_index"]) != new_idx:
+                        cur.execute(
+                            "UPDATE panes SET slot_index = ? WHERE id = ?",
+                            (new_idx, r["id"]),
+                        )
             self._conn.commit()
-            return cur.rowcount > 0
+            return deleted
 
     def create_alert(
         self,

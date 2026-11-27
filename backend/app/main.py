@@ -371,7 +371,7 @@ def create_app(
         return {"pane": _serialize_pane(pane), "snapshot": snapshot}
 
     @app.delete("/api/panes/{pane_id}")
-    async def delete_pane(pane_id: str, request: Request) -> dict[str, bool]:
+    async def delete_pane(pane_id: str, request: Request) -> dict[str, Any]:
         user_id = get_current_user_id(request, settings)
         db: Database = request.app.state.db
         hub: SpreadHub = request.app.state.hub
@@ -381,7 +381,8 @@ def create_app(
         ok = db.delete_pane(pane_id, user_id)
         if ok:
             await hub.remove_pane(pane_id)
-        return {"ok": ok}
+        remaining = db.get_user_panes(user_id)
+        return {"ok": ok, "panes": [_serialize_pane(p) for p in remaining]}
 
     @app.put("/api/panes/{pane_id}")
     async def update_pane(pane_id: str, request: Request) -> dict[str, Any]:

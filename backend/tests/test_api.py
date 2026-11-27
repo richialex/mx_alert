@@ -537,6 +537,7 @@ def test_mtf_signal_no_startup_duplicate_or_intrabar_bounce_spam(tmp_path: Path)
     import asyncio
     from app.db import Database, default_pane_config
     from app.hub import SpreadHub
+    from app.lot_sizes import LotSizeRegistry
     from app.providers.base import Bar, MarketDataProvider
 
     class MtfFakeProvider(MarketDataProvider):
@@ -602,12 +603,19 @@ def test_mtf_signal_no_startup_duplicate_or_intrabar_bounce_spam(tmp_path: Path)
             }
         )
         pane = db.create_pane(user.id, cfg)
-        hub = SpreadHub(db=db, provider=provider, notifier=notifier)  # type: ignore[arg-type]
+        hub = SpreadHub(
+            db=db,
+            provider=provider,
+            notifier=notifier,  # type: ignore[arg-type]
+            lot_registry=LotSizeRegistry(enable_network=False),
+        )
         await hub.sync_pane_subscriptions(pane)
 
         # Startup/sync seeded current bar's transition; marking pane dirty on same bar must NOT fire duplicate
         hub._dirty_panes.add(pane.id)
         await hub.startup()
+        if hub._warmup_task is not None:
+            await hub._warmup_task
         await asyncio.sleep(0.65)
         assert notifier.sent == []
 
@@ -644,3 +652,76 @@ def test_mtf_signal_no_startup_duplicate_or_intrabar_bounce_spam(tmp_path: Path)
         db.close()
 
     asyncio.run(scenario())
+
+
+def test_delete_pane_compacts_remaining_slots(tmp_path: Path):
+    settings = Settings(
+        data_provider="mock",
+        dev_auth_bypass=True,
+        allowed_telegram_ids="",
+        telegram_bot_token="",
+        simulate_live_ticks=False,
+        db_path=str(tmp_path / "compact_slots.db"),
+        session_secret="test-secret",
+    )
+    provider = MoexIssProvider(simulate_live=False, force_mock=True)
+    app = create_app(settings_override=settings, provider_override=provider)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/dev", json={"username": "alex", "telegram_id": 555777}).status_code == 200
+        created_ids: list[str] = []
+        for sym in ("TATN", "SBER", "GAZP", "LKOH", "ROSN"):
+            r = client.post("/api/panes", json={"mode": "single", "instrument1": sym})
+            assert r.status_code == 200
+            created_ids.append(r.json()["pane"]["id"])
+
+        # Delete 4th pane (slot_index = 3, LKOH) -> ROSN (slot 4) must compact to slot 3
+        r_del = client.delete(f"/api/panes/{created_ids[3]}")
+        assert r_del.status_code == 200
+        body = r_del.json()
+        assert body["ok"] is True
+        assert [p["slotIndex"] for p in body["panes"]] == [0, 1, 2, 3]
+        assert [p["config"]["instrument1"] for p in body["panes"]] == ["TATN", "SBER", "GAZP", "ROSN"]
+
+        ws_panes = client.get("/api/workspace").json()["panes"]
+        assert [p["slotIndex"] for p in ws_panes] == [0, 1, 2, 3]
+        assert [p["config"]["instrument1"] for p in ws_panes] == ["TATN", "SBER", "GAZP", "ROSN"]
+
+
+def test_spread_snapshot_and_tick_include_legs_with_moex_lot_sizes(tmp_path: Path):
+    from app.spread_engine import extract_pane_tick
+
+    settings = Settings(
+        data_provider="mock",
+        dev_auth_bypass=True,
+        allowed_telegram_ids="",
+        telegram_bot_token="",
+        simulate_live_ticks=False,
+        db_path=str(tmp_path / "legs_lot.db"),
+        session_secret="test-secret",
+    )
+    provider = MoexIssProvider(simulate_live=False, force_mock=True)
+    app = create_app(settings_override=settings, provider_override=provider)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/dev", json={"username": "alex", "telegram_id": 555777}).status_code == 200
+        r = client.post(
+            "/api/panes",
+            json={
+                "mode": "spread",
+                "instrument1": "IRAO",
+                "instrument2": "FEES",
+                "multiplier": 100.0,
+                "spread_type": "Divide",
+                "base_tf_sec": 60,
+            },
+        )
+        assert r.status_code == 200
+        snap = r.json()["snapshot"]
+        legs = snap["legs"]
+        assert legs is not None
+        assert legs["lotSize1"] == 100
+        assert legs["lotSize2"] == 10000
+        assert legs["lotValue1"] == round(legs["price1"] * 100, 4)
+        assert legs["lotValue2"] == round(legs["price2"] * 10000, 4)
+        assert extract_pane_tick(snap)["legs"] == legs

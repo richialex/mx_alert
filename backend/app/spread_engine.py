@@ -306,6 +306,7 @@ def compute_single_snapshot(
         "lastBarLow": last_candle["low"] if last_candle else None,
         "lastBarHigh": last_candle["high"] if last_candle else None,
         "transitions": [],
+        "legs": None,
     }
 
 
@@ -314,6 +315,8 @@ def compute_spread_snapshot(
     bars2: list[Bar],
     cfg: SpreadConfig,
     max_output_bars: int = 2000,
+    lot_size1: int = 1,
+    lot_size2: int = 1,
 ) -> dict[str, Any]:
     """Exact 1-to-1 Python port of spread_mtf.md."""
     aligned = align_pair_bars(bars1, bars2)
@@ -329,6 +332,7 @@ def compute_spread_snapshot(
             "lastBarLow": None,
             "lastBarHigh": None,
             "transitions": [],
+            "legs": None,
         }
 
     st11 = _TfStatsState(cfg.tf1_sec, cfg.len1)
@@ -539,6 +543,20 @@ def compute_spread_snapshot(
     # Sort TF3 -> TF2 -> TF1 just like Pine f_htf draw order
     htf_list.sort(key=lambda b: (-b["tfIndex"], b["tStart"]))
 
+    _, final_b1, final_b2 = aligned[-1]
+    ls1 = max(1, int(lot_size1))
+    ls2 = max(1, int(lot_size2))
+    p1 = round(float(final_b1.close), 6)
+    p2 = round(float(final_b2.close), 6)
+    legs_info = {
+        "price1": p1,
+        "lotSize1": ls1,
+        "lotValue1": round(p1 * ls1, 4),
+        "price2": p2,
+        "lotSize2": ls2,
+        "lotValue2": round(p2 * ls2, 4),
+    }
+
     return {
         "candles": candles_out,
         "bbMain": {
@@ -562,6 +580,7 @@ def compute_spread_snapshot(
         "lastBarLow": last_candle["low"] if last_candle else None,
         "lastBarHigh": last_candle["high"] if last_candle else None,
         "transitions": last_transitions,
+        "legs": legs_info,
     }
 
 
@@ -599,4 +618,5 @@ def extract_pane_tick(snapshot: dict[str, Any]) -> dict[str, Any]:
         "bgSignal": last_bg,
         "table": snapshot.get("table"),
         "lastPrice": snapshot.get("lastPrice"),
+        "legs": snapshot.get("legs"),
     }
