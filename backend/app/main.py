@@ -391,13 +391,31 @@ def create_app(
         pane = db.get_pane(pane_id)
         if not pane or pane.user_id != user_id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
+        prev_cfg = SpreadConfig.from_dict(pane.config)
         raw_cfg = await request.json()
         merged = {**pane.config, **(raw_cfg.get("config", raw_cfg))}
         cfg = SpreadConfig.from_dict(merged)
+        scale_changed = (
+            cfg.mode != prev_cfg.mode
+            or cfg.instrument1.strip().upper() != prev_cfg.instrument1.strip().upper()
+            or (
+                cfg.mode == "spread"
+                and (
+                    cfg.instrument2.strip().upper() != prev_cfg.instrument2.strip().upper()
+                    or cfg.spread_type != prev_cfg.spread_type
+                    or cfg.multiplier != prev_cfg.multiplier
+                )
+            )
+        )
         updated = db.update_pane_config(pane_id, cfg.to_dict())
         assert updated is not None
         snapshot = await hub.sync_pane_subscriptions(updated)
-        return {"pane": _serialize_pane(updated), "snapshot": snapshot}
+        removed_alert_ids: list[str] = []
+        if scale_changed:
+            removed_alert_ids = db.clear_pane_alerts(pane_id, user_id)
+            for aid in removed_alert_ids:
+                await hub.broadcast_user(user_id, {"type": "alert_deleted", "alertId": aid, "paneId": pane_id})
+        return {"pane": _serialize_pane(updated), "snapshot": snapshot, "alertsCleared": bool(removed_alert_ids)}
 
     @app.post("/api/panes/{pane_id}/alerts")
     async def create_alert(pane_id: str, payload: CreateAlertRequest, request: Request) -> dict[str, Any]:
@@ -408,8 +426,7 @@ def create_app(
         if not pane or pane.user_id != user_id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
 
-        snapshot = await hub.ensure_pane_ready(pane)
-        last_price = snapshot.get("lastPrice")
+        last_price = await hub.get_pane_last_price(pane)
         direction = "above" if (last_price is None or payload.price >= float(last_price)) else "below"
         style_dict = payload.style.model_dump(exclude_none=True) if payload.style else None
         alert = db.create_alert(
@@ -434,8 +451,7 @@ def create_app(
         pane = db.get_pane(alert.pane_id)
         if not pane:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
-        snapshot = await hub.ensure_pane_ready(pane)
-        last_price = snapshot.get("lastPrice")
+        last_price = await hub.get_pane_last_price(pane)
         next_price = payload.price if payload.price is not None else alert.price
         next_style = payload.style.model_dump(exclude_none=True) if payload.style is not None else None
         direction = "above" if (last_price is None or next_price >= float(last_price)) else "below"

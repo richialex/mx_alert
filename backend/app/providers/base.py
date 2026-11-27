@@ -25,6 +25,10 @@ class MarketDataProvider(ABC):
     def is_connected(self) -> bool:
         return True
 
+    @property
+    def is_catching_up(self) -> bool:
+        return False
+
     @abstractmethod
     async def get_history(
         self,

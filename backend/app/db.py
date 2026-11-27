@@ -498,6 +498,17 @@ class Database:
             )
             self._conn.commit()
 
+    def clear_pane_alerts(self, pane_id: str, user_id: str) -> list[str]:
+        with self._lock:
+            cur = self._conn.cursor()
+            rows = cur.execute(
+                "SELECT id FROM alerts WHERE pane_id = ? AND user_id = ? AND active = 1",
+                (pane_id, user_id),
+            ).fetchall()
+            cur.execute("DELETE FROM alerts WHERE pane_id = ? AND user_id = ?", (pane_id, user_id))
+            self._conn.commit()
+            return [str(r["id"]) for r in rows]
+
     def create_drawing(
         self,
         user_id: str,

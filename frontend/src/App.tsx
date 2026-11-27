@@ -78,7 +78,11 @@ function mergePaneTick(prev: SpreadSnapshot | undefined, tick: PaneTickPayload):
     if (idx >= 0) htfCandles[idx] = hc;
     else htfCandles.push(hc);
   }
-  const bgSignals = upsertTimePoint(prev.bgSignals, tick.bgSignal);
+  const bgSignals = tick.bgSignal
+    ? upsertTimePoint(prev.bgSignals, tick.bgSignal)
+    : prev.bgSignals.length > 0 && prev.bgSignals[prev.bgSignals.length - 1].time === tick.candle.time
+    ? prev.bgSignals.slice(0, -1)
+    : prev.bgSignals;
   return {
     ...prev,
     candles,
@@ -346,6 +350,9 @@ export function App() {
     const res = await api.updatePaneConfig(paneId, config);
     setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
     setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
+    if (res.alertsCleared) {
+      setAlerts((prev) => prev.filter((a) => a.paneId !== paneId));
+    }
   };
 
   const handleCreateAlert = async (paneId: string, price: number, style?: AlertStyle) => {

@@ -90,7 +90,7 @@ export const api = {
       method: 'DELETE',
     }),
   updatePaneConfig: (paneId: string, config: Partial<SpreadConfig>) =>
-    request<{ pane: PaneInfo; snapshot: SpreadSnapshot }>(`/api/panes/${paneId}`, {
+    request<{ pane: PaneInfo; snapshot: SpreadSnapshot; alertsCleared?: boolean }>(`/api/panes/${paneId}`, {
       method: 'PUT',
       body: JSON.stringify({ config }),
     }),

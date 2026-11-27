@@ -386,3 +386,261 @@ def test_mtf_alert_level_filtering_and_formatting():
     assert "СЛАБЫЙ" in tg1 and "🟡" in toast1
     assert "СИЛЬНЫЙ" in tg2 and "🟠🔥" in tg2 and "сильный" in toast2
     assert "МАКСИМАЛЬНЫЙ" in tg3 and "🔴🚨" in tg3 and "максимальный" in toast3
+
+
+def test_spread_alerts_ignore_unsynced_legs_and_wicks_until_real_cross(tmp_path: Path):
+    import asyncio
+    from app.db import Database, default_pane_config
+    from app.hub import SpreadHub
+    from app.providers.base import Bar, BarCallback, MarketDataProvider
+
+    class FakeProvider(MarketDataProvider):
+        name = "fake"
+
+        def __init__(self, history: dict[str, list[Bar]]) -> None:
+            self.history = history
+            self._catching_up = False
+            self.cb: BarCallback | None = None
+
+        @property
+        def is_catching_up(self) -> bool:
+            return self._catching_up
+
+        async def get_history(self, symbol: str, tf_sec: int, bars_count: int = 1200, from_ts: int | None = None) -> list[Bar]:
+            return list(self.history.get(symbol, []))[-bars_count:]
+
+        async def subscribe(self, symbol: str, tf_sec: int, callback: BarCallback) -> None:
+            self.cb = callback
+
+        async def unsubscribe(self, symbol: str, tf_sec: int) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    class SpyNotifier:
+        def __init__(self) -> None:
+            self.sent: list[tuple[int | None, str]] = []
+
+        async def send_message(self, chat_id: int | None, text: str) -> bool:
+            self.sent.append((chat_id, text))
+            return True
+
+        async def close(self) -> None:
+            return None
+
+    async def scenario() -> None:
+        base_ts = 1_700_000_040
+        tatn_hist = [
+            Bar(time=base_ts - 60, open=606.0, high=610.0, low=602.0, close=606.0),
+            Bar(time=base_ts, open=606.0, high=610.0, low=602.0, close=606.0),
+        ]
+        tatnp_hist = [
+            Bar(time=base_ts - 60, open=600.0, high=604.0, low=596.0, close=600.0),
+            Bar(time=base_ts, open=600.0, high=604.0, low=596.0, close=600.0),
+        ]
+        provider = FakeProvider({"TATN": tatn_hist, "TATNP": tatnp_hist})
+        notifier = SpyNotifier()
+        db = Database(tmp_path / "alerts_sync.db")
+        user = db.upsert_telegram_user(123456, "alex", "Alex")
+        pane = db.create_pane(
+            user.id,
+            default_pane_config(instrument1="TATN", instrument2="TATNP", multiplier=1000.0, spread_type="Divide"),
+        )
+        hub = SpreadHub(db=db, provider=provider, notifier=notifier)  # type: ignore[arg-type]
+        await hub.sync_pane_subscriptions(pane)
+
+        a_up = db.create_alert(user.id, pane.id, price=1016.6, direction="above")
+        a_dn = db.create_alert(user.id, pane.id, price=1007.0, direction="below")
+
+        # 1. New candle starts for TATNP only while TATN is still at base_ts (old high=610.0).
+        # Unsynced cross-candle division (610 / 600 * 1000 = 1016.67) must NOT trigger.
+        await hub._on_bar("TATNP", 60, Bar(time=base_ts + 60, open=600.0, high=600.0, low=600.0, close=600.0))
+        assert notifier.sent == []
+
+        # 2. TATN catches up on base_ts + 60 with huge wicks (high=620, low=590) but close=606.0 -> spread=1010.0.
+        # Bar wicks must NOT trigger close-based alerts.
+        await hub._on_bar("TATN", 60, Bar(time=base_ts + 60, open=606.0, high=620.0, low=590.0, close=606.0))
+        assert notifier.sent == []
+
+        # 3. Older historical bar or reconnect catch-up must NOT trigger alerts.
+        await hub._on_bar("TATN", 60, Bar(time=base_ts - 60, open=650.0, high=650.0, low=650.0, close=650.0))
+        assert notifier.sent == []
+
+        provider._catching_up = True
+        await hub._on_bar("TATN", 60, Bar(time=base_ts + 60, open=606.0, high=620.0, low=590.0, close=615.0))
+        assert notifier.sent == []
+        provider._catching_up = False
+
+        # 4. Synchronized live bar crosses above 1016.6 (610.2 / 600.0 * 1000 = 1017.0).
+        await hub._on_bar("TATN", 60, Bar(time=base_ts + 60, open=606.0, high=610.2, low=605.0, close=610.2))
+        assert len(notifier.sent) == 1
+        assert "1016.6000" in notifier.sent[0][1]
+        assert "1017.0000" in notifier.sent[0][1]
+        assert db.get_alert(a_up.id).active is False  # type: ignore[union-attr]
+        assert db.get_alert(a_dn.id).active is True  # type: ignore[union-attr]
+
+        await hub.shutdown()
+        db.close()
+
+    asyncio.run(scenario())
+
+
+def test_pane_scale_change_clears_stale_alerts_but_tf_change_keeps_them(tmp_path: Path):
+    settings = Settings(
+        data_provider="mock",
+        dev_auth_bypass=True,
+        allowed_telegram_ids="",
+        telegram_bot_token="",
+        simulate_live_ticks=False,
+        db_path=str(tmp_path / "scale_clear.db"),
+        session_secret="test-secret",
+    )
+    provider = MoexIssProvider(simulate_live=False, force_mock=True)
+    app = create_app(settings_override=settings, provider_override=provider)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/dev", json={"username": "alex", "telegram_id": 555777}).status_code == 200
+        r_pane = client.post(
+            "/api/panes",
+            json={
+                "mode": "spread",
+                "instrument1": "TATN",
+                "instrument2": "TATNP",
+                "multiplier": 100.0,
+                "spread_type": "Divide",
+                "base_tf_sec": 60,
+            },
+        )
+        assert r_pane.status_code == 200
+        pane_id = r_pane.json()["pane"]["id"]
+        last_px = float(r_pane.json()["snapshot"]["lastPrice"])
+
+        r_alert = client.post(f"/api/panes/{pane_id}/alerts", json={"price": last_px + 2.0})
+        assert r_alert.status_code == 200
+        assert len(client.get("/api/workspace").json()["alerts"]) == 1
+
+        # Changing base TF only preserves alerts
+        r_tf = client.put(f"/api/panes/{pane_id}", json={"base_tf_sec": 300})
+        assert r_tf.status_code == 200
+        assert r_tf.json()["alertsCleared"] is False
+        assert len(client.get("/api/workspace").json()["alerts"]) == 1
+
+        # Changing multiplier clears stale alerts
+        r_mult = client.put(f"/api/panes/{pane_id}", json={"multiplier": 1000.0})
+        assert r_mult.status_code == 200
+        assert r_mult.json()["alertsCleared"] is True
+        assert len(client.get("/api/workspace").json()["alerts"]) == 0
+
+
+def test_mtf_signal_no_startup_duplicate_or_intrabar_bounce_spam(tmp_path: Path):
+    import asyncio
+    from app.db import Database, default_pane_config
+    from app.hub import SpreadHub
+    from app.providers.base import Bar, MarketDataProvider
+
+    class MtfFakeProvider(MarketDataProvider):
+        name = "mtf_fake"
+
+        def __init__(self, b1: list[Bar], b2: list[Bar]) -> None:
+            self.b1 = b1
+            self.b2 = b2
+
+        async def get_history(self, symbol: str, tf_sec: int, bars_count: int = 1200, from_ts: int | None = None) -> list[Bar]:
+            return list(self.b1 if symbol == "TATN" else self.b2)[-bars_count:]
+
+        async def subscribe(self, symbol: str, tf_sec: int, callback) -> None:
+            return None
+
+        async def unsubscribe(self, symbol: str, tf_sec: int) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    class SpyNotifier:
+        def __init__(self) -> None:
+            self.sent: list[tuple[int | None, str]] = []
+
+        async def send_message(self, chat_id: int | None, text: str) -> bool:
+            self.sent.append((chat_id, text))
+            return True
+
+        async def close(self) -> None:
+            return None
+
+    async def scenario() -> None:
+        start_ts = 1_699_945_200
+        # Oscillating history across 120m so stdev > 0, final historical bar already triggers level >= 2
+        prices1 = [100.0 + ((-1) ** (i // 5)) * 1.0 for i in range(120)] + [120.0]
+        prices2 = [100.0] * 121
+        b1 = [Bar(time=start_ts + i * 60, open=p, high=p + 0.2, low=p - 0.2, close=p) for i, p in enumerate(prices1)]
+        b2 = [Bar(time=start_ts + i * 60, open=p, high=p + 0.2, low=p - 0.2, close=p) for i, p in enumerate(prices2)]
+
+        provider = MtfFakeProvider(b1, b2)
+        notifier = SpyNotifier()
+        db = Database(tmp_path / "mtf_dedup.db")
+        user = db.upsert_telegram_user(777888, "alex", "Alex")
+        cfg = default_pane_config(instrument1="TATN", instrument2="TATNP", multiplier=100.0, spread_type="Divide")
+        cfg.update(
+            {
+                "len1": 5,
+                "mult1": 1.2,
+                "len2": 5,
+                "mult2": 1.8,
+                "len3": 5,
+                "mult3": 2.5,
+                "show1": True,
+                "tf1_sec": 300,
+                "show2": True,
+                "tf2_sec": 900,
+                "show3": False,
+                "mtf_alerts_enabled": True,
+                "mtf_alert_lvl1": True,
+                "mtf_alert_lvl2": True,
+                "mtf_alert_lvl3": True,
+            }
+        )
+        pane = db.create_pane(user.id, cfg)
+        hub = SpreadHub(db=db, provider=provider, notifier=notifier)  # type: ignore[arg-type]
+        await hub.sync_pane_subscriptions(pane)
+
+        # Startup/sync seeded current bar's transition; marking pane dirty on same bar must NOT fire duplicate
+        hub._dirty_panes.add(pane.id)
+        await hub.startup()
+        await asyncio.sleep(0.65)
+        assert notifier.sent == []
+
+        # Bar 121 returns spread to baseline (all_up == 0 so next bar starts from prev_all_up == 0)
+        reset_ts = start_ts + 121 * 60
+        await hub._on_bar("TATNP", 60, Bar(time=reset_ts, open=100.0, high=100.0, low=100.0, close=100.0))
+        await hub._on_bar("TATN", 60, Bar(time=reset_ts, open=100.0, high=100.0, low=100.0, close=100.0))
+        await asyncio.sleep(0.65)
+        assert notifier.sent == []
+
+        # Bar 122 climbs lvl1 -> lvl2 -> lvl1 -> lvl2 on the SAME bar
+        next_ts = start_ts + 122 * 60
+        await hub._on_bar("TATNP", 60, Bar(time=next_ts, open=100.0, high=100.0, low=100.0, close=100.0))
+        await hub._on_bar("TATN", 60, Bar(time=next_ts, open=100.0, high=102.5, low=100.0, close=102.5))
+        await asyncio.sleep(0.65)
+        count_after_lvl1 = len(notifier.sent)
+        assert count_after_lvl1 == 1
+        assert "Ур. 1" in notifier.sent[0][1]
+
+        # Escalates to lvl2 on same bar
+        await hub._on_bar("TATN", 60, Bar(time=next_ts, open=100.0, high=120.0, low=100.0, close=120.0))
+        await asyncio.sleep(0.65)
+        assert len(notifier.sent) == 2
+        assert "Ур. 2" in notifier.sent[1][1]
+
+        # Bounces back to lvl1 then back to lvl2 on the SAME bar -> must NOT spam again
+        await hub._on_bar("TATN", 60, Bar(time=next_ts, open=100.0, high=102.5, low=100.0, close=102.5))
+        await asyncio.sleep(0.65)
+        await hub._on_bar("TATN", 60, Bar(time=next_ts, open=100.0, high=120.0, low=100.0, close=120.0))
+        await asyncio.sleep(0.65)
+        assert len(notifier.sent) == 2
+
+        await hub.shutdown()
+        db.close()
+
+    asyncio.run(scenario())

@@ -61,10 +61,11 @@ class SpreadHub:
         self._stream_panes: dict[tuple[str, int], set[str]] = defaultdict(set)
         self._pane_streams: dict[str, set[tuple[str, int]]] = defaultdict(set)
         self._snapshots: dict[str, dict[str, Any]] = {}
-        self._last_mtf_sig: dict[str, tuple[int, str, int]] = {}
+        self._sent_mtf_sigs: dict[str, tuple[int, set[tuple[str, int]]]] = {}
         self._ws_clients: dict[str, set[WebSocket]] = defaultdict(set)
         self._dirty_panes: set[str] = set()
         self._lock = asyncio.Lock()
+        self._sync_lock = asyncio.Lock()
         self._warmup_task: asyncio.Task[None] | None = None
         self._flush_task: asyncio.Task[None] | None = None
         self._cache_flush_task: asyncio.Task[None] | None = None
@@ -202,77 +203,95 @@ class SpreadHub:
                 break
             await self._flush_dirty_bars_to_cache()
 
+    def _seed_mtf_sigs_from_snapshot_locked(self, pane_id: str, snapshot: dict[str, Any]) -> None:
+        candles = snapshot.get("candles") or []
+        if not candles:
+            self._sent_mtf_sigs.pop(pane_id, None)
+            return
+        bar_ts = int(candles[-1]["time"])
+        trs = snapshot.get("transitions") or []
+        sent: set[tuple[str, int]] = set()
+        for tr in trs:
+            d = str(tr["direction"])
+            lvl = int(tr["level"])
+            for l in range(1, lvl + 1):
+                sent.add((d, l))
+        self._sent_mtf_sigs[pane_id] = (bar_ts, sent)
+
     async def sync_pane_subscriptions(self, pane: PaneRecord) -> dict[str, Any]:
-        cfg = SpreadConfig.from_dict(pane.config)
-        bars_count = self._required_history_bars(cfg)
-        if cfg.mode == "single":
-            needed = {(cfg.instrument1.strip().upper(), cfg.base_tf_sec)}
-        else:
-            needed = {
-                (cfg.instrument1.strip().upper(), cfg.base_tf_sec),
-                (cfg.instrument2.strip().upper(), cfg.base_tf_sec),
-            }
+        async with self._sync_lock:
+            cfg = SpreadConfig.from_dict(pane.config)
+            bars_count = self._required_history_bars(cfg)
+            if cfg.mode == "single":
+                needed = {(cfg.instrument1.strip().upper(), cfg.base_tf_sec)}
+            else:
+                needed = {
+                    (cfg.instrument1.strip().upper(), cfg.base_tf_sec),
+                    (cfg.instrument2.strip().upper(), cfg.base_tf_sec),
+                }
 
-        to_unsubscribe: list[tuple[str, int]] = []
-        to_fetch: list[tuple[str, int, bool]] = []
+            to_unsubscribe: list[tuple[str, int]] = []
+            to_fetch: list[tuple[str, int, bool]] = []
 
-        async with self._lock:
-            old = self._pane_streams.get(pane.id, set())
-            removed = old - needed
-            for key in removed:
-                self._stream_panes[key].discard(pane.id)
-                if not self._stream_panes[key]:
-                    self._stream_panes.pop(key, None)
-                    self._bars.pop(key, None)
-                    self._stream_requested_bars.pop(key, None)
-                    to_unsubscribe.append(key)
-            self._pane_streams[pane.id] = set()
+            async with self._lock:
+                old = self._pane_streams.get(pane.id, set())
+                removed = old - needed
+                for key in removed:
+                    self._stream_panes[key].discard(pane.id)
+                    if not self._stream_panes[key]:
+                        self._stream_panes.pop(key, None)
+                        self._bars.pop(key, None)
+                        self._stream_requested_bars.pop(key, None)
+                        to_unsubscribe.append(key)
+                self._pane_streams[pane.id] = set()
 
-            for sym, tf in needed:
-                key = (sym.upper(), tf)
-                self._stream_panes[key].add(pane.id)
-                self._pane_streams[pane.id].add(key)
-                prev_requested = self._stream_requested_bars.get(key, 0)
-                if key not in self._bars or bars_count > prev_requested:
-                    to_fetch.append((sym.upper(), tf, key not in self._bars))
+                for sym, tf in needed:
+                    key = (sym.upper(), tf)
+                    self._stream_panes[key].add(pane.id)
+                    self._pane_streams[pane.id].add(key)
+                    prev_requested = self._stream_requested_bars.get(key, 0)
+                    if key not in self._bars or bars_count > prev_requested:
+                        to_fetch.append((sym.upper(), tf, key not in self._bars))
 
-        for sym, tf in to_unsubscribe:
-            await self._provider.unsubscribe(sym, tf)
+            for sym, tf in to_unsubscribe:
+                await self._provider.unsubscribe(sym, tf)
 
-        fetched: list[tuple[tuple[str, int], list[Bar], bool]] = []
-        for sym, tf, is_new in to_fetch:
-            bars = await self._load_stream_history(sym, tf, bars_count=bars_count)
-            fetched.append(((sym, tf), bars, is_new))
+            fetched: list[tuple[tuple[str, int], list[Bar], bool]] = []
+            for sym, tf, is_new in to_fetch:
+                bars = await self._load_stream_history(sym, tf, bars_count=bars_count)
+                fetched.append(((sym, tf), bars, is_new))
 
-        async with self._lock:
-            for key, bars, _ in fetched:
-                if key in self._stream_panes and self._stream_panes[key]:
-                    self._bars[key] = bars
-                    self._stream_requested_bars[key] = max(self._stream_requested_bars.get(key, 0), bars_count)
-            snapshot = self._recompute_pane_locked(pane)
+            async with self._lock:
+                for key, bars, _ in fetched:
+                    if key in self._stream_panes and self._stream_panes[key]:
+                        self._bars[key] = bars
+                        self._stream_requested_bars[key] = max(self._stream_requested_bars.get(key, 0), bars_count)
+                snapshot = self._recompute_pane_locked(pane)
+                self._seed_mtf_sigs_from_snapshot_locked(pane.id, snapshot)
 
-        for key, _, is_new in fetched:
-            if is_new and key in self._stream_panes and self._stream_panes[key]:
-                await self._provider.subscribe(key[0], key[1], self._on_bar)
+            for key, _, is_new in fetched:
+                if is_new and key in self._stream_panes and self._stream_panes[key]:
+                    await self._provider.subscribe(key[0], key[1], self._on_bar)
 
-        return snapshot
+            return snapshot
 
     async def remove_pane(self, pane_id: str) -> None:
-        to_unsubscribe: list[tuple[str, int]] = []
-        async with self._lock:
-            self._dirty_panes.discard(pane_id)
-            old = self._pane_streams.pop(pane_id, set())
-            for key in old:
-                self._stream_panes[key].discard(pane_id)
-                if not self._stream_panes[key]:
-                    self._stream_panes.pop(key, None)
-                    self._bars.pop(key, None)
-                    self._stream_requested_bars.pop(key, None)
-                    to_unsubscribe.append(key)
-            self._snapshots.pop(pane_id, None)
-            self._last_mtf_sig.pop(pane_id, None)
-        for sym, tf in to_unsubscribe:
-            await self._provider.unsubscribe(sym, tf)
+        async with self._sync_lock:
+            to_unsubscribe: list[tuple[str, int]] = []
+            async with self._lock:
+                self._dirty_panes.discard(pane_id)
+                old = self._pane_streams.pop(pane_id, set())
+                for key in old:
+                    self._stream_panes[key].discard(pane_id)
+                    if not self._stream_panes[key]:
+                        self._stream_panes.pop(key, None)
+                        self._bars.pop(key, None)
+                        self._stream_requested_bars.pop(key, None)
+                        to_unsubscribe.append(key)
+                self._snapshots.pop(pane_id, None)
+                self._sent_mtf_sigs.pop(pane_id, None)
+            for sym, tf in to_unsubscribe:
+                await self._provider.unsubscribe(sym, tf)
 
     async def ensure_pane_ready(self, pane: PaneRecord) -> dict[str, Any]:
         if pane.id in self._snapshots:
@@ -290,29 +309,51 @@ class SpreadHub:
         self._snapshots[pane.id] = snapshot
         return snapshot
 
-    def _quick_last_price_locked(self, cfg: SpreadConfig) -> tuple[float | None, float | None, float | None]:
+    @staticmethod
+    def _compute_close_price(cfg: SpreadConfig, c1: float, c2: float | None) -> float:
+        if cfg.mode == "single":
+            return round(c1, 5)
+        assert c2 is not None
+        if cfg.spread_type == "Divide":
+            denom = c2 if c2 != 0 else 1e-9
+            px = (c1 / denom) * cfg.multiplier
+        else:
+            px = (c1 - c2) * cfg.multiplier
+        return round(px, 5)
+
+    def _display_last_price_locked(self, cfg: SpreadConfig) -> float | None:
         b1 = self._bars.get((cfg.instrument1.strip().upper(), cfg.base_tf_sec), [])
         if not b1:
-            return None, None, None
-        last1 = b1[-1]
+            return None
         if cfg.mode == "single":
-            return round(last1.close, 5), round(last1.high, 5), round(last1.low, 5)
+            return self._compute_close_price(cfg, b1[-1].close, None)
         b2 = self._bars.get((cfg.instrument2.strip().upper(), cfg.base_tf_sec), [])
         if not b2:
-            return None, None, None
-        last2 = b2[-1]
-        if cfg.spread_type == "Divide":
-            c2 = last2.close if last2.close != 0 else 1e-9
-            h2 = last2.high if last2.high != 0 else 1e-9
-            l2 = last2.low if last2.low != 0 else 1e-9
-            px = (last1.close / c2) * cfg.multiplier
-            hi = (last1.high / h2) * cfg.multiplier
-            lo = (last1.low / l2) * cfg.multiplier
-        else:
-            px = (last1.close - last2.close) * cfg.multiplier
-            hi = (last1.high - last2.high) * cfg.multiplier
-            lo = (last1.low - last2.low) * cfg.multiplier
-        return round(px, 5), round(max(hi, px), 5), round(min(lo, px), 5)
+            return None
+        return self._compute_close_price(cfg, b1[-1].close, b2[-1].close)
+
+    def _live_alert_price_locked(self, cfg: SpreadConfig) -> float | None:
+        b1 = self._bars.get((cfg.instrument1.strip().upper(), cfg.base_tf_sec), [])
+        if not b1:
+            return None
+        if cfg.mode == "single":
+            return self._compute_close_price(cfg, b1[-1].close, None)
+        b2 = self._bars.get((cfg.instrument2.strip().upper(), cfg.base_tf_sec), [])
+        if not b2:
+            return None
+        if b1[-1].time != b2[-1].time:
+            return None
+        return self._compute_close_price(cfg, b1[-1].close, b2[-1].close)
+
+    async def get_pane_last_price(self, pane: PaneRecord) -> float | None:
+        await self.ensure_pane_ready(pane)
+        async with self._lock:
+            px = self._display_last_price_locked(SpreadConfig.from_dict(pane.config))
+            if px is not None:
+                return px
+            snap = self._snapshots.get(pane.id)
+            raw = snap.get("lastPrice") if snap else None
+            return float(raw) if raw is not None else None
 
     async def _on_bar(self, symbol: str, tf_sec: int, bar: Bar) -> None:
         key = (symbol.upper(), tf_sec)
@@ -321,6 +362,8 @@ class SpreadHub:
 
         async with self._lock:
             series = self._bars.setdefault(key, [])
+            prev_last_time = series[-1].time if series else None
+            is_live_tip = (prev_last_time is None or bar.time >= prev_last_time) and not self._provider.is_catching_up
             if series and series[-1].time == bar.time:
                 series[-1] = bar
             elif not series or bar.time > series[-1].time:
@@ -343,6 +386,8 @@ class SpreadHub:
             pane_ids = list(self._stream_panes.get(key, set()))
             for pid in pane_ids:
                 self._dirty_panes.add(pid)
+                if not is_live_tip:
+                    continue
                 pane = self._db.get_pane(pid)
                 if pane is None:
                     continue
@@ -350,17 +395,16 @@ class SpreadHub:
                 if not active_alerts:
                     continue
                 cfg = SpreadConfig.from_dict(pane.config)
-                last_px, bar_hi, bar_lo = self._quick_last_price_locked(cfg)
+                last_px = self._live_alert_price_locked(cfg)
                 if last_px is None:
                     continue
                 user = self._db.get_user(pane.user_id)
                 chat_id = user.telegram_id if user else None
                 for alert in active_alerts:
-                    hit = False
                     if alert.direction == "above":
-                        hit = (last_px >= alert.price) or (bar_hi is not None and bar_hi >= alert.price)
+                        hit = last_px >= alert.price
                     else:
-                        hit = (last_px <= alert.price) or (bar_lo is not None and bar_lo <= alert.price)
+                        hit = last_px <= alert.price
                     if hit:
                         self._db.mark_alert_triggered(alert.id)
                         pair_label = cfg.instrument1 if cfg.mode == "single" else f"{cfg.instrument1}/{cfg.instrument2}"
@@ -443,14 +487,22 @@ class SpreadHub:
                             if cfg.is_mtf_level_enabled(int(tr["level"]))
                         ]
                         if enabled_trs:
-                            top_tr = max(enabled_trs, key=lambda t: int(t["level"]))
-                            lvl = int(top_tr["level"])
-                            direction = str(top_tr["direction"])
-                            last_px = float(snapshot.get("lastPrice") or 0.0)
-                            bar_ts = snapshot["candles"][-1]["time"]
-                            sig_key = (bar_ts, direction, lvl)
-                            if self._last_mtf_sig.get(pane.id) != sig_key:
-                                self._last_mtf_sig[pane.id] = sig_key
+                            bar_ts = int(snapshot["candles"][-1]["time"])
+                            prev_entry = self._sent_mtf_sigs.get(pane.id)
+                            sent_set = prev_entry[1] if (prev_entry is not None and prev_entry[0] == bar_ts) else set()
+                            unsent_trs = [
+                                tr
+                                for tr in enabled_trs
+                                if (str(tr["direction"]), int(tr["level"])) not in sent_set
+                            ]
+                            if unsent_trs:
+                                top_tr = max(unsent_trs, key=lambda t: int(t["level"]))
+                                lvl = int(top_tr["level"])
+                                direction = str(top_tr["direction"])
+                                last_px = float(snapshot.get("lastPrice") or 0.0)
+                                for l in range(1, lvl + 1):
+                                    sent_set.add((direction, l))
+                                self._sent_mtf_sigs[pane.id] = (bar_ts, sent_set)
                                 pair_label = f"{cfg.instrument1}/{cfg.instrument2}"
                                 msg_text, toast_text = format_mtf_signal_messages(
                                     pair_label, direction, lvl, last_px

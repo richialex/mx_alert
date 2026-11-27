@@ -77,10 +77,16 @@ class AlorProvider(MarketDataProvider):
         self._ws_connected: bool = False
         self._ws_task: asyncio.Task[None] | None = None
         self._closed = False
+        self._has_connected_once: bool = False
+        self._reconnect_grace_until: float = 0.0
 
     @property
     def is_connected(self) -> bool:
         return self._ws_connected or not self._subs
+
+    @property
+    def is_catching_up(self) -> bool:
+        return time.monotonic() < self._reconnect_grace_until
 
     async def _ensure_jwt(self, force: bool = False) -> str:
         async with self._token_lock:
@@ -235,20 +241,21 @@ class AlorProvider(MarketDataProvider):
         if self._ws_task is None or self._ws_task.done():
             self._ws_task = asyncio.create_task(self._ws_loop())
 
-    async def _send_subscribe_frame(self, key: tuple[str, int], guid: str) -> None:
+    async def _send_subscribe_frame(self, key: tuple[str, int], guid: str, *, skip_history: bool = True) -> None:
         if self._ws is None:
             return
         symbol, tf_sec = key
         code, board = _parse_symbol(symbol, self._default_board)
         jwt = await self._ensure_jwt()
+        from_ts = int(time.time()) - (tf_sec * 5 if skip_history else max(tf_sec * 5, 300))
         frame = {
             "opcode": "BarsGetAndSubscribe",
             "exchange": self._exchange,
             "code": code,
             "instrumentGroup": board,
             "tf": _format_alor_tf(tf_sec),
-            "from": int(time.time()) - tf_sec * 5,
-            "skipHistory": True,
+            "from": from_ts,
+            "skipHistory": skip_history,
             "format": "Simple",
             "guid": guid,
             "token": jwt,
@@ -269,9 +276,13 @@ class AlorProvider(MarketDataProvider):
                     self._ws = ws
                     self._ws_connected = True
                     backoff = 1.0
-                    logger.info("Connected to Alor WebSocket (%d streams)", len(self._subs))
+                    is_reconnect = self._has_connected_once
+                    self._has_connected_once = True
+                    if is_reconnect:
+                        self._reconnect_grace_until = time.monotonic() + 2.0
+                    logger.info("Connected to Alor WebSocket (%d streams, reconnect=%s)", len(self._subs), is_reconnect)
                     for key, entry in list(self._subs.items()):
-                        await self._send_subscribe_frame(key, entry["guid"])
+                        await self._send_subscribe_frame(key, entry["guid"], skip_history=not is_reconnect)
 
                     async for raw in ws:
                         if self._closed:
