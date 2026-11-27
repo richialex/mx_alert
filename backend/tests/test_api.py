@@ -725,3 +725,69 @@ def test_spread_snapshot_and_tick_include_legs_with_moex_lot_sizes(tmp_path: Pat
         assert legs["lotValue1"] == round(legs["price1"] * 100, 4)
         assert legs["lotValue2"] == round(legs["price2"] * 10000, 4)
         assert extract_pane_tick(snap)["legs"] == legs
+
+
+def test_futures_spread_and_instrument_search(tmp_path: Path):
+    from app.lot_sizes import InstrumentRegistry
+    from app.providers.alor import AlorProvider
+
+    settings = Settings(
+        data_provider="mock",
+        dev_auth_bypass=True,
+        allowed_telegram_ids="",
+        telegram_bot_token="",
+        simulate_live_ticks=False,
+        db_path=str(tmp_path / "futures_search.db"),
+        session_secret="test-secret",
+    )
+    provider = MoexIssProvider(simulate_live=False, force_mock=True)
+    app = create_app(settings_override=settings, provider_override=provider)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/dev", json={"username": "alex", "telegram_id": 555777}).status_code == 200
+
+        # Search futures by prefix (CNY)
+        r_cny = client.get("/api/instruments?q=CNY")
+        assert r_cny.status_code == 200
+        cny_items = r_cny.json()["items"]
+        cny_by_sym = {it["symbol"]: it for it in cny_items}
+        assert "CNY-12.26" in cny_by_sym
+        assert cny_by_sym["CNY-12.26"]["secid"] == "CRZ6"
+        assert cny_by_sym["CNY-12.26"]["marketType"] == "futures"
+        assert "CNYRUBF" in cny_by_sym
+        assert cny_by_sym["CNYRUBF"]["marketType"] == "futures"
+
+        # Search stocks by prefix (TA)
+        r_ta = client.get("/api/instruments?q=TA&market=stock")
+        assert r_ta.status_code == 200
+        ta_syms = [it["symbol"] for it in r_ta.json()["items"]]
+        assert "TATN" in ta_syms and "TATNP" in ta_syms
+
+        # Create CNY-12.26 / CNYRUBF futures spread pane
+        r_pane = client.post(
+            "/api/panes",
+            json={
+                "mode": "spread",
+                "instrument1": "CNY-12.26",
+                "instrument2": "CNYRUBF",
+                "multiplier": 100.0,
+                "spread_type": "Divide",
+                "base_tf_sec": 60,
+            },
+        )
+        assert r_pane.status_code == 200
+        snap = r_pane.json()["snapshot"]
+        assert len(snap["candles"]) > 100
+        legs = snap["legs"]
+        assert legs["market1"] == "futures"
+        assert legs["market2"] == "futures"
+        assert legs["lotValue1"] == round(legs["price1"] * 1000.0, 4)
+        assert legs["lotValue2"] == round(legs["price2"] * 1000.0, 4)
+
+    # Ensure AlorProvider resolves dotted futures without splitting CNY-12.26 on '.'
+    reg = InstrumentRegistry(enable_network=False)
+    alor = AlorProvider("dummy-token", registry=reg)
+    m_dot = alor._registry.resolve("CNY-12.26")
+    m_short = alor._registry.resolve("CRZ6")
+    assert m_dot.alor_code == "CNY-12.26" and m_dot.board == "RFUD"
+    assert m_short.alor_code == "CNY-12.26" and m_short.board == "RFUD"

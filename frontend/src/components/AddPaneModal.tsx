@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import { PaneMode } from '../types';
+import { TickerAutocomplete } from './TickerAutocomplete';
 
 interface Props {
   initialMode: PaneMode;
@@ -17,14 +18,14 @@ interface Props {
   }) => Promise<void>;
 }
 
-const SINGLE_PRESETS = ['TATN', 'SBER', 'GAZP', 'LKOH', 'ROSN', 'YDEX'];
+const SINGLE_PRESETS = ['TATN', 'SBER', 'GAZP', 'LKOH', 'ROSN', 'CNYRUBF'];
 const SPREAD_PRESETS: Array<[string, string]> = [
   ['TATN', 'TATNP'],
   ['SBER', 'SBERP'],
   ['SNGS', 'SNGSP'],
   ['RTKM', 'RTKMP'],
-  ['MTLR', 'MTLRP'],
-  ['GAZP', 'LKOH'],
+  ['CNY-12.26', 'CNYRUBF'],
+  ['SI-12.26', 'USDRUBF'],
 ];
 
 export const AddPaneModal: React.FC<Props> = ({ initialMode, slotIndex, onClose, onCreate }) => {
@@ -135,11 +136,11 @@ export const AddPaneModal: React.FC<Props> = ({ initialMode, slotIndex, onClose,
           {mode === 'single' ? (
             <div className="grid-2">
               <label className="field">
-                <span>Тикер (MOEX)</span>
-                <input
+                <span>Тикер (MOEX / FORTS)</span>
+                <TickerAutocomplete
                   value={instrument1}
-                  onChange={(e) => setInstrument1(e.target.value)}
-                  placeholder="TATN"
+                  onChange={setInstrument1}
+                  placeholder="TATN или CNYRUBF"
                 />
               </label>
               <label className="field">
@@ -159,18 +160,18 @@ export const AddPaneModal: React.FC<Props> = ({ initialMode, slotIndex, onClose,
             <div className="grid-2">
               <label className="field">
                 <span>Instrument 1</span>
-                <input
+                <TickerAutocomplete
                   value={instrument1}
-                  onChange={(e) => setInstrument1(e.target.value)}
-                  placeholder="TATN"
+                  onChange={setInstrument1}
+                  placeholder="TATN или CNY-12.26"
                 />
               </label>
               <label className="field">
                 <span>Instrument 2</span>
-                <input
+                <TickerAutocomplete
                   value={instrument2}
-                  onChange={(e) => setInstrument2(e.target.value)}
-                  placeholder="TATNP"
+                  onChange={setInstrument2}
+                  placeholder="TATNP или CNYRUBF"
                 />
               </label>
               <label className="field">

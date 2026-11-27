@@ -184,9 +184,20 @@ export interface SpreadLegsInfo {
   price1: number;
   lotSize1: number;
   lotValue1: number;
+  market1?: 'stock' | 'futures';
   price2: number;
   lotSize2: number;
   lotValue2: number;
+  market2?: 'stock' | 'futures';
+}
+
+export interface InstrumentOption {
+  symbol: string;
+  secid: string;
+  board: string;
+  marketType: 'stock' | 'futures';
+  name: string;
+  lotSize: number;
 }
 
 export interface SpreadSnapshot {

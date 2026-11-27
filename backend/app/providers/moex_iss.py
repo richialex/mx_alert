@@ -11,12 +11,13 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from ..lot_sizes import InstrumentRegistry
 from .base import Bar, BarCallback, MarketDataProvider
 
 logger = logging.getLogger(__name__)
 MSK = ZoneInfo("Europe/Moscow")
 
-# Approximate MOEX stock reference prices for fallback synthetic mode
+# Approximate MOEX stock & futures reference prices for fallback synthetic mode
 BASE_PRICES: dict[str, float] = {
     "TATN": 615.0,
     "TATNP": 598.0,
@@ -34,14 +35,29 @@ BASE_PRICES: dict[str, float] = {
     "NVTK": 1020.0,
     "GMKN": 118.0,
     "YDEX": 3850.0,
+    "CNYRUBF": 12.32,
+    "CNY-12.26": 12.40,
+    "CRZ6": 12.40,
+    "CNY-3.27": 12.65,
+    "CRH7": 12.65,
+    "USDRUBF": 82.5,
+    "SI-12.26": 83200.0,
+    "SIZ6": 83200.0,
+    "EURRUBF": 90.0,
+    "EU-12.26": 90800.0,
+    "IMOEXF": 2750.0,
+    "SBRF-12.26": 28600.0,
+    "BR-12.26": 73.5,
+    "BR-1.27": 74.0,
 }
 
 
 def _clean_symbol(symbol: str) -> tuple[str, str]:
     s = symbol.strip().upper()
     if "." in s:
-        board, code = s.split(".", 1)
-        return code, board
+        prefix, rest = s.split(".", 1)
+        if prefix.isascii() and prefix.isalpha() and 3 <= len(prefix) <= 4 and rest:
+            return rest, prefix
     return s, "TQBR"
 
 
@@ -75,7 +91,14 @@ def _aggregate_bars(bars: list[Bar], tf_sec: int) -> list[Bar]:
 def generate_synthetic_history(symbol: str, tf_sec: int, bars_count: int = 1200) -> list[Bar]:
     """Deterministic correlated synthetic history when MOEX ISS is unreachable."""
     code, _ = _clean_symbol(symbol)
-    root = code[:-1] if len(code) >= 4 and code.endswith("P") else code
+    if "-" in code:
+        root = code.split("-", 1)[0]
+    elif code.endswith("RUBF") and len(code) > 4:
+        root = code[:-4]
+    elif len(code) >= 4 and code.endswith("P"):
+        root = code[:-1]
+    else:
+        root = code
     base_price = BASE_PRICES.get(code, 100.0 + (sum(ord(c) for c in code) % 200))
 
     now = int(time.time())
@@ -120,9 +143,15 @@ def generate_synthetic_history(symbol: str, tf_sec: int, bars_count: int = 1200)
 class MoexIssProvider(MarketDataProvider):
     """Public MOEX ISS REST provider (15-min delayed) with synthetic fallback & optional live tick simulator."""
 
-    def __init__(self, simulate_live: bool = True, force_mock: bool = False) -> None:
+    def __init__(
+        self,
+        simulate_live: bool = True,
+        force_mock: bool = False,
+        registry: InstrumentRegistry | None = None,
+    ) -> None:
         self._simulate_live = simulate_live
         self._force_mock = force_mock
+        self._registry = registry or InstrumentRegistry(enable_network=False)
         self.name = "mock" if force_mock else "moex_iss"
         self._http = httpx.AsyncClient(timeout=10.0)
         self._subs: dict[tuple[str, int], BarCallback] = {}
@@ -132,12 +161,18 @@ class MoexIssProvider(MarketDataProvider):
         self._rng = random.Random(42)
 
     async def _fetch_iss_candles(self, symbol: str, interval: int, max_bars: int, days_back: int = 20) -> list[Bar]:
-        code, board = _clean_symbol(symbol)
+        meta = self._registry.resolve(symbol)
         from_date = (datetime.now(MSK) - timedelta(days=days_back)).strftime("%Y-%m-%d")
-        url = (
-            f"http://iss.moex.com/iss/engines/stock/markets/shares/"
-            f"boards/{board}/securities/{code}/candles.json"
-        )
+        if meta.market_type == "futures":
+            url = (
+                f"http://iss.moex.com/iss/engines/futures/markets/forts/"
+                f"boards/{meta.board}/securities/{meta.secid}/candles.json"
+            )
+        else:
+            url = (
+                f"http://iss.moex.com/iss/engines/stock/markets/shares/"
+                f"boards/{meta.board}/securities/{meta.secid}/candles.json"
+            )
         all_bars: dict[int, Bar] = {}
         start = 0
         for _ in range(12):

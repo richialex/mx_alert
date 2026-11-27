@@ -23,6 +23,7 @@ from .candle_cache import CandleCache
 from .config import ROOT_DIR, Settings, get_settings
 from .db import AlertRecord, Database, DrawingRecord, PaneRecord, UserRecord, default_pane_config
 from .hub import SpreadHub
+from .lot_sizes import InstrumentRegistry
 from .providers.alor import AlorProvider
 from .providers.base import MarketDataProvider
 from .providers.moex_iss import MoexIssProvider
@@ -33,7 +34,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 logger = logging.getLogger(__name__)
 
 
-def build_provider(settings: Settings) -> MarketDataProvider:
+def build_provider(
+    settings: Settings,
+    registry: InstrumentRegistry | None = None,
+) -> MarketDataProvider:
     kind = settings.resolved_provider
     if kind == "alor" and settings.alor_refresh_token.strip():
         logger.info("Using AlorProvider (exchange=%s, board=%s)", settings.alor_exchange, settings.alor_board)
@@ -41,12 +45,13 @@ def build_provider(settings: Settings) -> MarketDataProvider:
             refresh_token=settings.alor_refresh_token,
             exchange=settings.alor_exchange,
             board=settings.alor_board,
+            registry=registry,
         )
     if kind == "mock":
         logger.info("Using MoexIssProvider in mock mode")
-        return MoexIssProvider(simulate_live=settings.simulate_live_ticks, force_mock=True)
+        return MoexIssProvider(simulate_live=settings.simulate_live_ticks, force_mock=True, registry=registry)
     logger.info("Using MoexIssProvider (simulate_live=%s)", settings.simulate_live_ticks)
-    return MoexIssProvider(simulate_live=settings.simulate_live_ticks, force_mock=False)
+    return MoexIssProvider(simulate_live=settings.simulate_live_ticks, force_mock=False, registry=registry)
 
 
 class DevLoginRequest(BaseModel):
@@ -152,12 +157,24 @@ def create_app(
     async def lifespan(app: FastAPI):
         db = Database(settings.resolved_db_path)
         candle_cache = CandleCache(settings.resolved_db_path.parent / "candles_cache.db")
-        provider = provider_override or build_provider(settings)
+        enable_net = (
+            settings.resolved_provider != "mock"
+            and getattr(provider_override, "name", "") != "mock"
+        )
+        lot_registry = InstrumentRegistry(enable_network=enable_net, default_board=settings.alor_board)
+        provider = provider_override or build_provider(settings, registry=lot_registry)
         notifier = TelegramNotifier(settings.telegram_bot_token)
-        hub = SpreadHub(db=db, provider=provider, notifier=notifier, candle_cache=candle_cache)
+        hub = SpreadHub(
+            db=db,
+            provider=provider,
+            notifier=notifier,
+            candle_cache=candle_cache,
+            lot_registry=lot_registry,
+        )
         app.state.settings = settings
         app.state.db = db
         app.state.candle_cache = candle_cache
+        app.state.lot_registry = lot_registry
         app.state.hub = hub
         app.state.notifier = notifier
         await hub.startup()
@@ -313,6 +330,19 @@ def create_app(
             f"✅ <b>Spread MTF</b>: тестовое уведомление для <b>@{user.username}</b> доставлено!",
         )
         return {"ok": ok, "detail": detail}
+
+    @app.get("/api/instruments")
+    async def list_instruments(
+        request: Request,
+        q: str = "",
+        market: Literal["all", "stock", "futures"] = "all",
+        limit: int = 40,
+    ) -> dict[str, Any]:
+        get_current_user_id(request, settings)
+        reg: InstrumentRegistry = request.app.state.lot_registry
+        await reg.refresh_all()
+        capped = max(1, min(100, limit))
+        return {"items": reg.search(q, market=market, limit=capped)}
 
     @app.get("/api/workspace")
     async def get_workspace(request: Request) -> dict[str, Any]:

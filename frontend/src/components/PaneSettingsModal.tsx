@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import { PaneInfo, SpreadConfig } from '../types';
+import { TickerAutocomplete } from './TickerAutocomplete';
 
 interface Props {
   pane: PaneInfo;
@@ -65,11 +66,11 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, onClose, onSave }) =>
             <div className="settings-section">
               <div className="section-title">Инструмент</div>
               <label className="field">
-                <span>Тикер (MOEX)</span>
-                <input
+                <span>Тикер (MOEX / FORTS)</span>
+                <TickerAutocomplete
                   value={form.instrument1}
-                  onChange={(e) => set('instrument1', e.target.value)}
-                  placeholder="TATN"
+                  onChange={(val) => set('instrument1', val)}
+                  placeholder="TATN или CNYRUBF"
                 />
               </label>
             </div>
@@ -80,18 +81,18 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, onClose, onSave }) =>
             <div className="grid-2">
               <label className="field">
                 <span>Instrument 1</span>
-                <input
+                <TickerAutocomplete
                   value={form.instrument1}
-                  onChange={(e) => set('instrument1', e.target.value)}
-                  placeholder="TATN"
+                  onChange={(val) => set('instrument1', val)}
+                  placeholder="TATN или CNY-12.26"
                 />
               </label>
               <label className="field">
                 <span>Instrument 2</span>
-                <input
+                <TickerAutocomplete
                   value={form.instrument2}
-                  onChange={(e) => set('instrument2', e.target.value)}
-                  placeholder="TATNP"
+                  onChange={(val) => set('instrument2', val)}
+                  placeholder="TATNP или CNYRUBF"
                 />
               </label>
               <label className="field">

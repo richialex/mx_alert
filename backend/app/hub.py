@@ -17,7 +17,7 @@ from .spread_engine import (
     compute_spread_snapshot,
     extract_pane_tick,
 )
-from .lot_sizes import LotSizeRegistry
+from .lot_sizes import InstrumentRegistry
 from .telegram_bot import TelegramNotifier
 
 logger = logging.getLogger(__name__)
@@ -50,13 +50,13 @@ class SpreadHub:
         provider: MarketDataProvider,
         notifier: TelegramNotifier,
         candle_cache: CandleCache | None = None,
-        lot_registry: LotSizeRegistry | None = None,
+        lot_registry: InstrumentRegistry | None = None,
     ) -> None:
         self._db = db
         self._provider = provider
         self._notifier = notifier
         self._candle_cache = candle_cache
-        self._lot_registry = lot_registry or LotSizeRegistry(enable_network=(provider.name != "mock"))
+        self._lot_registry = lot_registry or InstrumentRegistry(enable_network=(provider.name != "mock"))
 
         self._bars: dict[tuple[str, int], list[Bar]] = {}
         self._dirty_bars: dict[tuple[str, int], dict[int, Bar]] = defaultdict(dict)
@@ -90,7 +90,7 @@ class SpreadHub:
             self._cache_flush_task = asyncio.create_task(self._cache_flush_loop())
 
     async def _warmup_panes(self) -> None:
-        await self._lot_registry.refresh_board("TQBR")
+        await self._lot_registry.refresh_all()
         for pane in self._db.get_all_panes():
             if self._closed:
                 return
@@ -260,14 +260,14 @@ class SpreadHub:
             for sym, tf in to_unsubscribe:
                 await self._provider.unsubscribe(sym, tf)
 
+            await self._lot_registry.ensure_symbol(cfg.instrument1)
+            if cfg.mode != "single":
+                await self._lot_registry.ensure_symbol(cfg.instrument2)
+
             fetched: list[tuple[tuple[str, int], list[Bar], bool]] = []
             for sym, tf, is_new in to_fetch:
                 bars = await self._load_stream_history(sym, tf, bars_count=bars_count)
                 fetched.append(((sym, tf), bars, is_new))
-
-            if cfg.mode != "single":
-                await self._lot_registry.ensure_symbol(cfg.instrument1)
-                await self._lot_registry.ensure_symbol(cfg.instrument2)
 
             async with self._lock:
                 for key, bars, _ in fetched:
@@ -313,12 +313,18 @@ class SpreadHub:
             snapshot = compute_single_snapshot(b1, cfg)
         else:
             b2 = self._bars.get((cfg.instrument2.strip().upper(), cfg.base_tf_sec), [])
+            m1 = self._lot_registry.resolve(cfg.instrument1)
+            m2 = self._lot_registry.resolve(cfg.instrument2)
             snapshot = compute_spread_snapshot(
                 b1,
                 b2,
                 cfg,
-                lot_size1=self._lot_registry.get_lot_size(cfg.instrument1),
-                lot_size2=self._lot_registry.get_lot_size(cfg.instrument2),
+                lot_size1=m1.lot_size,
+                lot_size2=m2.lot_size,
+                value_mult1=m1.value_multiplier,
+                value_mult2=m2.value_multiplier,
+                market1=m1.market_type,
+                market2=m2.market_type,
             )
         self._snapshots[pane.id] = snapshot
         return snapshot

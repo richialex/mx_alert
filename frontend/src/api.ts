@@ -5,6 +5,7 @@ import {
   DrawingInfo,
   DrawingKind,
   HealthInfo,
+  InstrumentOption,
   LayoutType,
   PaneInfo,
   PaneMode,
@@ -129,6 +130,10 @@ export const api = {
     request<{ removed: number }>(`/api/panes/${paneId}/drawings`, {
       method: 'DELETE',
     }),
+  searchInstruments: (q = '', market: 'all' | 'stock' | 'futures' = 'all', limit = 40) =>
+    request<{ items: InstrumentOption[] }>(
+      `/api/instruments?q=${encodeURIComponent(q)}&market=${market}&limit=${limit}`,
+    ),
 };
 
 export function createWebSocketUrl(): string {

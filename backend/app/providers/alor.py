@@ -11,20 +11,10 @@ from typing import Any
 import httpx
 import websockets
 
+from ..lot_sizes import InstrumentRegistry
 from .base import Bar, BarCallback, MarketDataProvider
 
 logger = logging.getLogger(__name__)
-
-
-def _parse_symbol(raw_symbol: str, default_board: str) -> tuple[str, str]:
-    s = raw_symbol.strip().upper()
-    if "." in s:
-        board, code = s.split(".", 1)
-        return code, board
-    if ":" in s:
-        _, code = s.split(":", 1)
-        return code, default_board
-    return s, default_board
 
 
 def _format_alor_tf(tf_sec: int) -> str:
@@ -59,10 +49,12 @@ class AlorProvider(MarketDataProvider):
         refresh_token: str,
         exchange: str = "MOEX",
         board: str = "TQBR",
+        registry: InstrumentRegistry | None = None,
     ) -> None:
         self._refresh_token = refresh_token.strip()
         self._exchange = exchange.strip().upper() or "MOEX"
         self._default_board = board.strip().upper() or "TQBR"
+        self._registry = registry or InstrumentRegistry(enable_network=False, default_board=self._default_board)
         self._jwt: str = ""
         self._jwt_expires_at: float = 0.0
         self._token_lock = asyncio.Lock()
@@ -190,7 +182,8 @@ class AlorProvider(MarketDataProvider):
         bars_count: int = 1200,
         from_ts: int | None = None,
     ) -> list[Bar]:
-        code, board = _parse_symbol(symbol, self._default_board)
+        meta = self._registry.resolve(symbol)
+        code, board = meta.alor_code, meta.board
         to_ts = int(time.time()) + 60
 
         if tf_sec >= 86400:
@@ -245,7 +238,8 @@ class AlorProvider(MarketDataProvider):
         if self._ws is None:
             return
         symbol, tf_sec = key
-        code, board = _parse_symbol(symbol, self._default_board)
+        meta = self._registry.resolve(symbol)
+        code, board = meta.alor_code, meta.board
         jwt = await self._ensure_jwt()
         from_ts = int(time.time()) - (tf_sec * 5 if skip_history else max(tf_sec * 5, 300))
         frame = {

@@ -1825,7 +1825,11 @@ export const SpreadChartPane: React.FC<Props> = ({
           <div className="pos-calc-entry">
             <span
               className="pos-leg-label"
-              title={`${cfg.instrument1}: ${legs.price1} ₽ × ${legs.lotSize1} шт = ${legs.lotValue1} ₽/лот`}
+              title={
+                legs.market1 === 'futures'
+                  ? `${cfg.instrument1} (фьюч): котир. ${legs.price1} · контр. ≈ ${formatRub(legs.lotValue1)}`
+                  : `${cfg.instrument1}: ${legs.price1} ₽ × ${legs.lotSize1} шт = ${legs.lotValue1} ₽/лот`
+              }
             >
               {cfg.instrument1}
             </span>
@@ -1865,7 +1869,11 @@ export const SpreadChartPane: React.FC<Props> = ({
             <span className="pos-arrow">→</span>
             <span
               className="pos-leg-label"
-              title={`${cfg.instrument2}: ${legs.price2} ₽ × ${legs.lotSize2} шт = ${legs.lotValue2} ₽/лот`}
+              title={
+                legs.market2 === 'futures'
+                  ? `${cfg.instrument2} (фьюч): котир. ${legs.price2} · контр. ≈ ${formatRub(legs.lotValue2)}`
+                  : `${cfg.instrument2}: ${legs.price2} ₽ × ${legs.lotSize2} шт = ${legs.lotValue2} ₽/лот`
+              }
             >
               {cfg.instrument2}:
             </span>
