@@ -265,6 +265,7 @@ export const SpreadChartPane: React.FC<Props> = ({
   const magnetRef = useRef<boolean>(magnetEnabled);
   const drawingsLockedRef = useRef<boolean>(drawingsLocked);
   const pendingAnchorRef = useRef<{ t1: number; p1: number } | null>(null);
+  const clearHoverRef = useRef<(() => void) | null>(null);
   const cbRef = useRef({
     onCreateAlert,
     onUpdateAlert,
@@ -327,7 +328,18 @@ export const SpreadChartPane: React.FC<Props> = ({
       drawingsPrimitiveRef.current?.setPreview(null);
       setPendingText(null);
     }
+    if (!isActivePane || activeTool !== 'cursor') {
+      clearHoverRef.current?.();
+      drawingsPrimitiveRef.current?.setSelectedDrawingId(null);
+    }
   }, [activeTool, isActivePane]);
+
+  useEffect(() => {
+    if (drawingsLocked) {
+      clearHoverRef.current?.();
+      drawingsPrimitiveRef.current?.setSelectedDrawingId(null);
+    }
+  }, [drawingsLocked]);
 
   // Escape cancels active drawing or context menu
   useEffect(() => {
@@ -335,6 +347,8 @@ export const SpreadChartPane: React.FC<Props> = ({
       if (e.key === 'Escape') {
         pendingAnchorRef.current = null;
         drawingsPrimitiveRef.current?.setPreview(null);
+        drawingsPrimitiveRef.current?.setSelectedDrawingId(null);
+        clearHoverRef.current?.();
         setPendingText(null);
         setContextMenu(null);
         cbRef.current.onSelectTool('cursor');
@@ -586,10 +600,57 @@ export const SpreadChartPane: React.FC<Props> = ({
       }
     };
 
+    let hoverTimer: number | null = null;
+    let pendingHoverId: string | null = null;
+    let shownHoverId: string | null = null;
+
+    const setPriceRangeHoverTarget = (targetId: string | null) => {
+      if (targetId === null) {
+        if (hoverTimer !== null) {
+          window.clearTimeout(hoverTimer);
+          hoverTimer = null;
+        }
+        pendingHoverId = null;
+        if (shownHoverId !== null) {
+          shownHoverId = null;
+          drawingsPrimitiveRef.current?.setHoveredDrawingId(null);
+        } else {
+          drawingsPrimitiveRef.current?.setHoveredDrawingId(null);
+        }
+        return;
+      }
+      if (targetId === shownHoverId || targetId === pendingHoverId) {
+        return;
+      }
+      if (hoverTimer !== null) {
+        window.clearTimeout(hoverTimer);
+        hoverTimer = null;
+      }
+      if (shownHoverId !== null && shownHoverId !== targetId) {
+        shownHoverId = null;
+        drawingsPrimitiveRef.current?.setHoveredDrawingId(null);
+      }
+      pendingHoverId = targetId;
+      hoverTimer = window.setTimeout(() => {
+        hoverTimer = null;
+        pendingHoverId = null;
+        shownHoverId = targetId;
+        drawingsPrimitiveRef.current?.setHoveredDrawingId(targetId);
+      }, 100);
+    };
+
+    clearHoverRef.current = () => setPriceRangeHoverTarget(null);
+
+    const handleMouseLeave = () => {
+      setPriceRangeHoverTarget(null);
+      setHoverCursor('default');
+    };
+
     const handleMouseMoveHoverAndPreview = (e: MouseEvent) => {
       const tool = activeToolRef.current;
       const anchor = pendingAnchorRef.current;
       if (anchor && (tool === 'trendline' || tool === 'rect' || tool === 'price_range')) {
+        setPriceRangeHoverTarget(null);
         const coords = getChartCoords(e.clientX, e.clientY, true);
         if (coords && coords.time !== null) {
           const preset = getDrawingPreset(tool);
@@ -608,6 +669,7 @@ export const SpreadChartPane: React.FC<Props> = ({
       }
 
       if (tool !== 'cursor') {
+        setPriceRangeHoverTarget(null);
         setHoverCursor('crosshair');
         return;
       }
@@ -619,6 +681,7 @@ export const SpreadChartPane: React.FC<Props> = ({
       for (const a of alertsRef.current) {
         const lineY = candleSeries.priceToCoordinate(a.price);
         if (lineY !== null && Math.abs(lineY - y) <= 8) {
+          setPriceRangeHoverTarget(null);
           setHoverCursor('ns-resize');
           return;
         }
@@ -626,10 +689,12 @@ export const SpreadChartPane: React.FC<Props> = ({
       if (!drawingsLockedRef.current) {
         const hit = drawingsPrimitiveRef.current?.hitTestDetailed(x, y, 10);
         if (hit) {
+          setPriceRangeHoverTarget(hit.kind === 'price_range' ? hit.id : null);
           setHoverCursor(hit.kind === 'hline' ? 'ns-resize' : 'move');
           return;
         }
       }
+      setPriceRangeHoverTarget(null);
       setHoverCursor('default');
     };
 
@@ -721,6 +786,7 @@ export const SpreadChartPane: React.FC<Props> = ({
         }
 
         if (hitAlert) {
+          drawingsPrimitiveRef.current?.setSelectedDrawingId(null);
           e.preventDefault();
           e.stopPropagation();
           chartInst.applyOptions({ handleScroll: { pressedMouseMove: false } });
@@ -757,6 +823,11 @@ export const SpreadChartPane: React.FC<Props> = ({
         // 2. Check drawings (only when drawings are unlocked; with magnet if enabled)
         if (!drawingsLockedRef.current) {
           const hit = drawingsPrimitiveRef.current?.hitTestDetailed(startX, startY, 10);
+          if (!hit) {
+            drawingsPrimitiveRef.current?.setSelectedDrawingId(null);
+          } else if (hit.kind !== 'price_range') {
+            drawingsPrimitiveRef.current?.setSelectedDrawingId(null);
+          }
           if (hit) {
           const targetDrawing = drawingsRef.current.find((d) => d.id === hit.id);
           const startCoords = getChartCoords(e.clientX, e.clientY, false);
@@ -1014,6 +1085,7 @@ export const SpreadChartPane: React.FC<Props> = ({
       const tool = activeToolRef.current;
 
       if (tool !== 'cursor') {
+        drawingsPrimitiveRef.current?.setSelectedDrawingId(null);
         e.preventDefault();
         e.stopPropagation();
 
@@ -1104,6 +1176,7 @@ export const SpreadChartPane: React.FC<Props> = ({
 
       const hitAlert = findAlertHit(startY, 16);
       if (hitAlert) {
+        drawingsPrimitiveRef.current?.setSelectedDrawingId(null);
         const session: Extract<NonNullable<typeof activeTouchSession>, { kind: 'alert_drag' }> = {
           kind: 'alert_drag',
           alertId: hitAlert.id,
@@ -1336,6 +1409,11 @@ export const SpreadChartPane: React.FC<Props> = ({
 
       if (session.kind === 'drawing_drag') {
         drawingsPrimitiveRef.current?.setDragOverride(null, null);
+        if (session.hitKind === 'price_range') {
+          drawingsPrimitiveRef.current?.setSelectedDrawingId(session.hitId);
+        } else {
+          drawingsPrimitiveRef.current?.setSelectedDrawingId(null);
+        }
         if (session.moved) {
           cbRef.current.onUpdateDrawing(session.hitId, session.nextData);
         }
@@ -1343,6 +1421,7 @@ export const SpreadChartPane: React.FC<Props> = ({
       }
 
       if (session.kind === 'empty' && !session.moved && e.changedTouches.length > 0) {
+        drawingsPrimitiveRef.current?.setSelectedDrawingId(null);
         const touch = e.changedTouches[0];
         const now = Date.now();
         if (
@@ -1371,6 +1450,7 @@ export const SpreadChartPane: React.FC<Props> = ({
     el.addEventListener('dblclick', handleDblClick);
     el.addEventListener('click', handleClick);
     el.addEventListener('mousemove', handleMouseMoveHoverAndPreview);
+    el.addEventListener('mouseleave', handleMouseLeave);
     el.addEventListener('contextmenu', handleContextMenu);
     el.addEventListener('mousedown', handleMouseDownCapture, true);
     el.addEventListener('auxclick', handleAuxClick);
@@ -1381,11 +1461,14 @@ export const SpreadChartPane: React.FC<Props> = ({
 
     return () => {
       clearTouchTimers();
+      setPriceRangeHoverTarget(null);
+      clearHoverRef.current = null;
       restoreTouchScroll();
       activeMoveCleanup?.();
       el.removeEventListener('dblclick', handleDblClick);
       el.removeEventListener('click', handleClick);
       el.removeEventListener('mousemove', handleMouseMoveHoverAndPreview);
+      el.removeEventListener('mouseleave', handleMouseLeave);
       el.removeEventListener('contextmenu', handleContextMenu);
       el.removeEventListener('mousedown', handleMouseDownCapture, true);
       el.removeEventListener('auxclick', handleAuxClick);

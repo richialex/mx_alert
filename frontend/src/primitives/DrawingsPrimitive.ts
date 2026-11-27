@@ -29,6 +29,7 @@ interface RenderDrawing {
   price2: number;
   data: DrawingData;
   isPreview?: boolean;
+  showHandles?: boolean;
 }
 
 function pointToSegmentDist(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
@@ -297,7 +298,7 @@ class DrawingsRenderer implements ISeriesPrimitivePaneRenderer {
             ctx.stroke();
           }
 
-          if (!item.isPreview) {
+          if (item.showHandles) {
             ctx.fillStyle = isLight ? '#ffffff' : '#0f141e';
             ctx.strokeStyle = badgeCol;
             ctx.lineWidth = 1.8 * hR;
@@ -405,6 +406,8 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
   private _dragOverride: { id: string; data: DrawingData } | null = null;
   private _candles: OhlcPoint[] = [];
   private _baseTfSec = 60;
+  private _hoveredId: string | null = null;
+  private _selectedId: string | null = null;
   public theme: ThemeMode = 'dark';
 
   private _rebuildPriceAxisViews() {
@@ -461,6 +464,18 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
   setDragOverride(id: string | null, data: DrawingData | null) {
     this._dragOverride = id && data ? { id, data } : null;
     this._rebuildPriceAxisViews();
+    this._requestUpdate?.();
+  }
+
+  setHoveredDrawingId(id: string | null) {
+    if (this._hoveredId === id) return;
+    this._hoveredId = id;
+    this._requestUpdate?.();
+  }
+
+  setSelectedDrawingId(id: string | null) {
+    if (this._selectedId === id) return;
+    this._selectedId = id;
     this._requestUpdate?.();
   }
 
@@ -532,20 +547,26 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
     return candles[Math.round(idx)].time;
   }
 
-  private _toRenderItem(id: string, kind: DrawingKind, d: DrawingData, isPreview = false): RenderDrawing | null {
+  private _toRenderItem(
+    id: string,
+    kind: DrawingKind,
+    d: DrawingData,
+    isPreview = false,
+    showHandles = false,
+  ): RenderDrawing | null {
     if (!this._series) return null;
     const y1 = this._series.priceToCoordinate(d.p1);
     if (y1 === null) return null;
 
     if (kind === 'hline') {
-      return { id, kind, x1: 0, y1, x2: 0, y2: y1, price1: d.p1, price2: d.p1, data: d, isPreview };
+      return { id, kind, x1: 0, y1, x2: 0, y2: y1, price1: d.p1, price2: d.p1, data: d, isPreview, showHandles };
     }
 
     const x1 = this.timeToX(d.t1);
     if (x1 === null) return null;
 
     if (kind === 'ray' || kind === 'text' || kind === 'marker_up' || kind === 'marker_down') {
-      return { id, kind, x1, y1, x2: x1, y2: y1, price1: d.p1, price2: d.p1, data: d, isPreview };
+      return { id, kind, x1, y1, x2: x1, y2: y1, price1: d.p1, price2: d.p1, data: d, isPreview, showHandles };
     }
 
     const t2 = d.t2 ?? d.t1;
@@ -554,7 +575,7 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
     const y2 = this._series.priceToCoordinate(p2);
     if (x2 === null || y2 === null) return null;
 
-    return { id, kind, x1, y1, x2, y2, price1: d.p1, price2: p2, data: d, isPreview };
+    return { id, kind, x1, y1, x2, y2, price1: d.p1, price2: p2, data: d, isPreview, showHandles };
   }
 
   computeRenderItems(): RenderDrawing[] {
@@ -562,11 +583,15 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
     for (const d of this._drawings) {
       const effectiveData =
         this._dragOverride && this._dragOverride.id === d.id ? this._dragOverride.data : d.data;
-      const item = this._toRenderItem(d.id, d.kind, effectiveData, false);
+      const showHandles =
+        d.id === this._hoveredId ||
+        d.id === this._selectedId ||
+        (this._dragOverride !== null && this._dragOverride.id === d.id);
+      const item = this._toRenderItem(d.id, d.kind, effectiveData, false, showHandles);
       if (item) items.push(item);
     }
     if (this._preview) {
-      const pItem = this._toRenderItem('__preview__', this._preview.kind, this._preview.data, true);
+      const pItem = this._toRenderItem('__preview__', this._preview.kind, this._preview.data, true, false);
       if (pItem) items.push(pItem);
     }
     return items;
@@ -630,10 +655,11 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
           return { id: it.id, kind: it.kind, handle: 'body' };
         }
       } else if (it.kind === 'price_range') {
-        if (Math.hypot(x - it.x1, y - it.y1) <= 10) {
+        const handleRadius = Math.max(10, thresholdPx);
+        if (Math.hypot(x - it.x1, y - it.y1) <= handleRadius) {
           return { id: it.id, kind: it.kind, handle: 'p1' };
         }
-        if (Math.hypot(x - it.x2, y - it.y2) <= 10) {
+        if (Math.hypot(x - it.x2, y - it.y2) <= handleRadius) {
           return { id: it.id, kind: it.kind, handle: 'p2' };
         }
         let minX = Math.min(it.x1, it.x2);
