@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CandlestickChart, GitCompareArrows, LayoutGrid, Plus } from 'lucide-react';
+import { CandlestickChart, GitCompareArrows, LayoutGrid, Plus, X } from 'lucide-react';
 import { api, createWebSocketUrl } from './api';
 import { AddPaneModal } from './components/AddPaneModal';
+import { DrawingToolbar } from './components/DrawingToolbar';
 import { LoginScreen } from './components/LoginScreen';
 import { PaneSettingsModal } from './components/PaneSettingsModal';
 import { SpreadChartPane } from './components/SpreadChartPane';
 import { ToastContainer } from './components/ToastContainer';
 import { TopBar } from './components/TopBar';
+import { isValidLayout, LAYOUT_COUNTS } from './layouts';
 import {
   AlertInfo,
   AlertStyle,
@@ -14,6 +16,7 @@ import {
   DrawingData,
   DrawingInfo,
   DrawingKind,
+  DrawingTool,
   FundingItem,
   HealthInfo,
   HtfCandle,
@@ -126,13 +129,6 @@ function mergePaneTick(prev: SpreadSnapshot | undefined, tick: PaneTickPayload):
   };
 }
 
-const LAYOUT_COUNTS: Record<LayoutType, number> = {
-  '1x1': 1,
-  '2x1': 2,
-  '2x2': 4,
-  '3x2': 6,
-};
-
 function getInitialTheme(): ThemeMode {
   const saved = window.localStorage.getItem('spread_mtf_theme');
   return saved === 'light' ? 'light' : 'dark';
@@ -151,10 +147,26 @@ export function App() {
   const [editingPane, setEditingPane] = useState<PaneInfo | null>(null);
   const [addModalTarget, setAddModalTarget] = useState<{ mode: PaneMode; slotIndex: number } | null>(null);
   const [maximizedPaneId, setMaximizedPaneId] = useState<string | null>(null);
+  const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
+  const [magnetEnabled, setMagnetEnabled] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('spread_mtf_magnet') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [drawingsLocked, setDrawingsLocked] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('spread_mtf_drawings_locked') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [activePaneId, setActivePaneId] = useState<string | null>(null);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [isMobile, setIsMobile] = useState<boolean>(() => window.matchMedia('(max-width: 768px)').matches);
   const [mobileView, setMobileView] = useState<'single' | 'all'>('single');
   const [mobileActiveSlot, setMobileActiveSlot] = useState<number>(0);
-  const [wsConnected, setWsConnected] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
   const inFlightPanesRef = useRef<Set<string>>(new Set());
@@ -167,15 +179,39 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!maximizedPaneId) return;
+    try {
+      window.localStorage.setItem('spread_mtf_magnet', magnetEnabled ? '1' : '0');
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [magnetEnabled]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('spread_mtf_drawings_locked', drawingsLocked ? '1' : '0');
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [drawingsLocked]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !addModalTarget && !editingPane) {
+      if (e.key !== 'Escape' || addModalTarget || editingPane) return;
+      if (activeTool !== 'cursor') {
+        setActiveTool('cursor');
+        return;
+      }
+      if (confirmClearOpen) {
+        setConfirmClearOpen(false);
+        return;
+      }
+      if (maximizedPaneId) {
         setMaximizedPaneId(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [maximizedPaneId, addModalTarget, editingPane]);
+  }, [maximizedPaneId, addModalTarget, editingPane, activeTool, confirmClearOpen]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -191,15 +227,17 @@ export function App() {
   }, []);
 
   const loadWorkspace = useCallback(async () => {
-    const [ws, freshHealth] = await Promise.all([api.getWorkspace(), api.getHealth()]);
+    const ws = await api.getWorkspace();
+    const freshHealth = await api.getHealth();
     setHealth(freshHealth);
     setUser(ws.user);
-    setLayout(ws.user.layout);
+    const nextLayout: LayoutType = isValidLayout(ws.user.layout) ? ws.user.layout : '1x1';
+    setLayout(nextLayout);
     setPanes(ws.panes);
     setAlerts(ws.alerts);
     setDrawings(ws.drawings ?? []);
 
-    const visibleCount = LAYOUT_COUNTS[ws.user.layout] ?? 1;
+    const visibleCount = LAYOUT_COUNTS[nextLayout] ?? 1;
     const initialPanes = buildVisibleSlots(ws.panes, visibleCount)
       .map((s) => s.pane)
       .filter((p): p is PaneInfo => p !== null);
@@ -271,7 +309,6 @@ export function App() {
       wsRef.current = ws;
 
       ws.onopen = () => {
-        setWsConnected(true);
         pingTimer = window.setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) ws.send('ping');
         }, 20000);
@@ -308,7 +345,6 @@ export function App() {
       };
 
       ws.onclose = () => {
-        setWsConnected(false);
         if (pingTimer) window.clearInterval(pingTimer);
         if (!closed) {
           reconnectTimer = window.setTimeout(connect, 2500);
@@ -435,22 +471,40 @@ export function App() {
   const handleClearDrawings = async (paneId: string) => {
     await api.clearPaneDrawings(paneId);
     setDrawings((prev) => prev.filter((d) => d.paneId !== paneId));
+    setConfirmClearOpen(false);
   };
 
-  const handleSaveTelegramId = async (telegramId: number) => {
-    const res = await api.updateTelegramId(telegramId);
-    setUser(res.user);
-    pushToast('Telegram привязан', `Chat ID ${telegramId} сохранён для уведомлений`, 'info');
-  };
-
-  const handleTestTelegram = async () => {
-    const res = await api.testTelegram();
-    pushToast(res.ok ? 'Telegram тест OK' : 'Telegram ошибка', res.detail, res.ok ? 'info' : 'alert');
+  const handleClearAllDrawings = async () => {
+    const paneIdsWithDrawings = Array.from(new Set(drawings.map((d) => d.paneId)));
+    await Promise.all(paneIdsWithDrawings.map((pid) => api.clearPaneDrawings(pid)));
+    setDrawings([]);
+    setConfirmClearOpen(false);
   };
 
   const maximizedPane = useMemo(
     () => (maximizedPaneId ? panes.find((p) => p.id === maximizedPaneId) ?? null : null),
     [maximizedPaneId, panes],
+  );
+
+  const visiblePaneIds = useMemo(
+    () => new Set(slots.map((s) => s.pane?.id).filter((id): id is string => Boolean(id))),
+    [slots],
+  );
+
+  const focusedPaneForClear = useMemo(() => {
+    const withDrawings = panes.filter(
+      (p) => visiblePaneIds.has(p.id) && drawings.some((d) => d.paneId === p.id),
+    );
+    if (activePaneId) {
+      const activeMatch = withDrawings.find((p) => p.id === activePaneId);
+      if (activeMatch) return activeMatch;
+    }
+    return withDrawings.length === 1 ? withDrawings[0] : null;
+  }, [panes, drawings, visiblePaneIds, activePaneId]);
+
+  const focusedPaneDrawingsCount = useMemo(
+    () => (focusedPaneForClear ? drawings.filter((d) => d.paneId === focusedPaneForClear.id).length : 0),
+    [drawings, focusedPaneForClear],
   );
 
   const safeMobileSlot = Math.min(mobileActiveSlot, Math.max(0, slots.length - 1));
@@ -482,14 +536,10 @@ export function App() {
     <div className="app-shell">
       <TopBar
         user={user}
-        health={health}
         layout={layout}
         theme={theme}
-        wsConnected={wsConnected}
         onLayoutChange={handleLayoutChange}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-        onSaveTelegramId={handleSaveTelegramId}
-        onTestTelegram={handleTestTelegram}
         onLogout={handleLogout}
       />
 
@@ -526,65 +576,144 @@ export function App() {
         </div>
       )}
 
-      <main className={`charts-grid ${gridClass}`}>
-        {visibleSlots.map(({ slotIndex, pane }) =>
-          pane ? (
-            <SpreadChartPane
-              key={pane.id}
-              pane={pane}
-              snapshot={snapshots[pane.id]}
-              alerts={alerts.filter((a) => a.paneId === pane.id)}
-              drawings={drawings.filter((d) => d.paneId === pane.id)}
-              theme={theme}
-              isMaximized={maximizedPaneId === pane.id}
-              canMaximize={slots.length > 1 || maximizedPaneId === pane.id}
-              onToggleMaximize={(id) => setMaximizedPaneId((prev) => (prev === id ? null : id))}
-              onOpenSettings={setEditingPane}
-              onDeletePane={handleDeletePane}
-              onChangeTf={handleChangeTf}
-              onCreateAlert={handleCreateAlert}
-              onUpdateAlert={handleUpdateAlert}
-              onDeleteAlert={handleDeleteAlert}
-              onCreateDrawing={handleCreateDrawing}
-              onUpdateDrawing={handleUpdateDrawing}
-              onDeleteDrawing={handleDeleteDrawing}
-              onClearDrawings={handleClearDrawings}
-            />
-          ) : (
-            <div key={`empty-${slotIndex}`} className="empty-slot-pane">
-              <div className="empty-slot-badge">Окно #{slotIndex + 1}</div>
-              <div className="empty-slot-actions">
+      <div className="workspace-body">
+        <DrawingToolbar
+          activeTool={activeTool}
+          magnetEnabled={magnetEnabled}
+          drawingsLocked={drawingsLocked}
+          totalDrawingsCount={drawings.length}
+          onSelectTool={setActiveTool}
+          onToggleMagnet={() => setMagnetEnabled((v) => !v)}
+          onToggleLock={() => setDrawingsLocked((v) => !v)}
+          onRequestClearDrawings={() => setConfirmClearOpen(true)}
+        />
+
+        <main className={`charts-grid ${gridClass}`}>
+          {visibleSlots.map(({ slotIndex, pane }) =>
+            pane ? (
+              <SpreadChartPane
+                key={pane.id}
+                pane={pane}
+                snapshot={snapshots[pane.id]}
+                alerts={alerts.filter((a) => a.paneId === pane.id)}
+                drawings={drawings.filter((d) => d.paneId === pane.id)}
+                theme={theme}
+                activeTool={activeTool}
+                magnetEnabled={magnetEnabled}
+                drawingsLocked={drawingsLocked}
+                isActivePane={activePaneId === pane.id}
+                isMaximized={maximizedPaneId === pane.id}
+                canMaximize={slots.length > 1 || maximizedPaneId === pane.id}
+                onSelectTool={setActiveTool}
+                onActivatePane={setActivePaneId}
+                onToggleMaximize={(id) => setMaximizedPaneId((prev) => (prev === id ? null : id))}
+                onOpenSettings={setEditingPane}
+                onDeletePane={handleDeletePane}
+                onChangeTf={handleChangeTf}
+                onCreateAlert={handleCreateAlert}
+                onUpdateAlert={handleUpdateAlert}
+                onDeleteAlert={handleDeleteAlert}
+                onCreateDrawing={handleCreateDrawing}
+                onUpdateDrawing={handleUpdateDrawing}
+                onDeleteDrawing={handleDeleteDrawing}
+              />
+            ) : (
+              <div key={`empty-${slotIndex}`} className="empty-slot-pane">
+                <div className="empty-slot-badge">Окно #{slotIndex + 1}</div>
+                <div className="empty-slot-actions">
+                  <button
+                    type="button"
+                    className="empty-action-btn"
+                    onClick={() => setAddModalTarget({ mode: 'single', slotIndex })}
+                  >
+                    <CandlestickChart size={18} />
+                    <span>
+                      <strong>
+                        <Plus size={13} /> Добавить график
+                      </strong>
+                      <small>1 тикер</small>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="empty-action-btn empty-action-spread"
+                    onClick={() => setAddModalTarget({ mode: 'spread', slotIndex })}
+                  >
+                    <GitCompareArrows size={18} />
+                    <span>
+                      <strong>
+                        <Plus size={13} /> Добавить спред
+                      </strong>
+                      <small>2 тикера (MTF)</small>
+                    </span>
+                  </button>
+                </div>
+              </div>
+            ),
+          )}
+        </main>
+      </div>
+
+      {confirmClearOpen && (
+        <div className="modal-backdrop" onClick={() => setConfirmClearOpen(false)}>
+          <div className="modal-card modal-card-sm" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>Удалить рисунки?</h3>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setConfirmClearOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p className="confirm-text">
+                {focusedPaneForClear
+                  ? `На активном графике (${
+                      focusedPaneForClear.config.mode === 'single'
+                        ? focusedPaneForClear.config.instrument1
+                        : `${focusedPaneForClear.config.instrument1}/${focusedPaneForClear.config.instrument2}`
+                    }): ${focusedPaneDrawingsCount} рис. Всего на всех графиках: ${drawings.length}.`
+                  : `Будут удалены все нарисованные элементы (${drawings.length}) на всех графиках.`}
+              </p>
+              <div className="modal-footer">
                 <button
                   type="button"
-                  className="empty-action-btn"
-                  onClick={() => setAddModalTarget({ mode: 'single', slotIndex })}
+                  className="btn btn-secondary"
+                  onClick={() => setConfirmClearOpen(false)}
                 >
-                  <CandlestickChart size={18} />
-                  <span>
-                    <strong>
-                      <Plus size={13} /> Добавить график
-                    </strong>
-                    <small>1 тикер</small>
-                  </span>
+                  Отмена
                 </button>
+                {focusedPaneForClear && drawings.length > focusedPaneDrawingsCount && (
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={() => handleClearDrawings(focusedPaneForClear.id)}
+                  >
+                    Только текущий ({focusedPaneDrawingsCount})
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="empty-action-btn empty-action-spread"
-                  onClick={() => setAddModalTarget({ mode: 'spread', slotIndex })}
+                  className="btn btn-danger"
+                  onClick={() => {
+                    if (focusedPaneForClear && drawings.length === focusedPaneDrawingsCount) {
+                      handleClearDrawings(focusedPaneForClear.id);
+                    } else {
+                      handleClearAllDrawings();
+                    }
+                  }}
                 >
-                  <GitCompareArrows size={18} />
-                  <span>
-                    <strong>
-                      <Plus size={13} /> Добавить спред
-                    </strong>
-                    <small>2 тикера (MTF)</small>
-                  </span>
+                  {focusedPaneForClear && drawings.length === focusedPaneDrawingsCount
+                    ? `Удалить (${drawings.length})`
+                    : `Удалить на всех (${drawings.length})`}
                 </button>
               </div>
             </div>
-          ),
-        )}
-      </main>
+          </div>
+        </div>
+      )}
 
       {addModalTarget && (
         <AddPaneModal

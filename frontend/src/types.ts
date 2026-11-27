@@ -1,4 +1,18 @@
-export type LayoutType = '1x1' | '2x1' | '2x2' | '3x2';
+export type LayoutType =
+  | '1x1'
+  | '2x1'
+  | '1x2'
+  | '3x1'
+  | '1x3'
+  | '3-left'
+  | '3-top'
+  | '2x2'
+  | '4x1'
+  | '1x4'
+  | '4-left'
+  | '5-3top2bot'
+  | '3x2'
+  | '2x3';
 export type PaneMode = 'single' | 'spread';
 export type ThemeMode = 'dark' | 'light';
 export type DrawingKind =
@@ -200,10 +214,21 @@ export interface InstrumentOption {
   lotSize: number;
 }
 
+export type FundingStatusPhase =
+  | 'intraday_forecast'
+  | 'intraday_waiting'
+  | 'settled_today'
+  | 'settled_today_fri'
+  | 'overnight'
+  | 'overnight_mon'
+  | 'weekend';
+
 export interface FundingItem {
   symbol: string;
   legIndex: 1 | 2;
   lotSize: number;
+  statusPhase: FundingStatusPhase;
+  hasSpotForecast: boolean;
   isForecastActive: boolean;
   primaryRubPerLot: number;
   primaryPct: number;
@@ -211,6 +236,7 @@ export interface FundingItem {
   forecastMinutes: number;
   settledRubPerLot: number | null;
   settledDate: string | null;
+  prevSettledRubPerLot: number | null;
   avg10dRubPerLot: number | null;
   posDays10d: number;
   negDays10d: number;

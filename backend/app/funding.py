@@ -386,7 +386,8 @@ class FundingMonitor:
         now_msk = datetime.now(MSK)
         today_msk = now_msk.strftime("%Y-%m-%d")
         hhmm = now_msk.strftime("%H:%M")
-        in_day_window = now_msk.weekday() < 5 and ("10:00" <= hhmm < "18:50")
+        wd = now_msk.weekday()
+        in_day_window = wd < 5 and ("10:00" <= hhmm < "18:50")
 
         items: list[dict[str, Any]] = []
         for leg_idx, raw_sym, leg_px in legs_to_check:
@@ -400,6 +401,7 @@ class FundingMonitor:
                 continue
 
             lot_sz = max(1, meta.lot_size)
+            has_spot_forecast = meta.secid.upper() in _FORECAST_SPECS
             settled_rub = round(state.settled_swaprate * lot_sz, 2) if state.settled_swaprate is not None else None
             forecast_rub = round(state.forecast_swaprate * lot_sz, 2) if state.forecast_swaprate is not None else None
 
@@ -413,6 +415,15 @@ class FundingMonitor:
                     and in_day_window
                 )
 
+            if wd >= 5:
+                status_phase = "weekend"
+            elif hhmm < "10:00":
+                status_phase = "overnight_mon" if wd == 0 else "overnight"
+            elif hhmm < "18:50":
+                status_phase = "intraday_forecast" if is_forecast_active else "intraday_waiting"
+            else:
+                status_phase = "settled_today_fri" if wd == 4 else "settled_today"
+
             primary_rub = forecast_rub if is_forecast_active else (settled_rub if settled_rub is not None else forecast_rub)
             if primary_rub is None:
                 continue
@@ -422,6 +433,12 @@ class FundingMonitor:
             primary_pct = round((primary_rub / notional_rub) * 100.0, 4) if notional_rub > 0 else 0.0
 
             hist_rub = [round(r * lot_sz, 2) for r in state.hist_rates]
+            prev_hist_rub: float | None = None
+            if hist_rub:
+                if settled_rub is not None and abs(hist_rub[-1] - settled_rub) < 1e-4:
+                    prev_hist_rub = hist_rub[-2] if len(hist_rub) >= 2 else None
+                else:
+                    prev_hist_rub = hist_rub[-1]
             avg10 = round(sum(hist_rub) / len(hist_rub), 2) if hist_rub else None
             pos_days = sum(1 for r in hist_rub if r > 0)
             neg_days = sum(1 for r in hist_rub if r < 0)
@@ -431,6 +448,8 @@ class FundingMonitor:
                     "symbol": meta.symbol,
                     "legIndex": leg_idx,
                     "lotSize": lot_sz,
+                    "statusPhase": status_phase,
+                    "hasSpotForecast": has_spot_forecast,
                     "isForecastActive": is_forecast_active,
                     "primaryRubPerLot": primary_rub,
                     "primaryPct": primary_pct,
@@ -438,6 +457,7 @@ class FundingMonitor:
                     "forecastMinutes": state.forecast_minutes,
                     "settledRubPerLot": settled_rub,
                     "settledDate": state.settled_date,
+                    "prevSettledRubPerLot": prev_hist_rub,
                     "avg10dRubPerLot": avg10,
                     "posDays10d": pos_days,
                     "negDays10d": neg_days,

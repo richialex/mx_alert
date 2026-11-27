@@ -119,10 +119,13 @@ def test_api_workspace_snapshot_and_alerts(tmp_path: Path):
         r_seventh = client.post("/api/panes", json={"mode": "single", "instrument1": "GMKN"})
         assert r_seventh.status_code == 400
 
-        # Switch layout to 3x2 (6 charts)
-        r_lay = client.put("/api/workspace/layout", json={"layout": "3x2"})
-        assert r_lay.status_code == 200
-        assert r_lay.json()["layout"] == "3x2"
+        # Switch across new TradingView-style layouts and reject invalid layout strings
+        for lay in ("1x2", "3-left", "4-left", "5-3top2bot", "2x3", "3x2"):
+            r_lay = client.put("/api/workspace/layout", json={"layout": lay})
+            assert r_lay.status_code == 200
+            assert r_lay.json()["layout"] == lay
+        assert client.get("/api/workspace").json()["user"]["layout"] == "3x2"
+        assert client.put("/api/workspace/layout", json={"layout": "9x9"}).status_code == 422
 
         # Verify new timeframes 30m, 1H, 4H, 1D
         for tf_sec in (1800, 3600, 14400, 86400):
@@ -835,7 +838,18 @@ def test_perpetual_funding_calculation_and_snapshot(tmp_path: Path):
         assert f["symbol"] == "CNYRUBF"
         assert f["legIndex"] == 2
         assert f["lotSize"] == 1000
+        assert f["statusPhase"] in {
+            "intraday_forecast",
+            "intraday_waiting",
+            "settled_today",
+            "settled_today_fri",
+            "overnight",
+            "overnight_mon",
+            "weekend",
+        }
+        assert f["hasSpotForecast"] is True
         assert f["settledRubPerLot"] == 4.69
+        assert "prevSettledRubPerLot" in f
         assert f["totalDays10d"] == 10
         assert f["avg10dRubPerLot"] > 0
 

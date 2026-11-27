@@ -12,24 +12,11 @@ import {
   Time,
 } from 'lightweight-charts';
 import {
-  ArrowDown,
-  ArrowRight,
-  ArrowUp,
   Bell,
-  BellPlus,
-  Lock,
-  Magnet,
   Maximize2,
   Minimize2,
-  Minus,
-  MousePointer2,
   Scale,
   Settings,
-  Square,
-  Trash2,
-  TrendingUp,
-  Type,
-  Unlock,
   X,
 } from 'lucide-react';
 import {
@@ -66,8 +53,14 @@ interface Props {
   alerts: AlertInfo[];
   drawings: DrawingInfo[];
   theme: ThemeMode;
+  activeTool: DrawingTool;
+  magnetEnabled: boolean;
+  drawingsLocked: boolean;
+  isActivePane: boolean;
   isMaximized?: boolean;
   canMaximize?: boolean;
+  onSelectTool: (tool: DrawingTool) => void;
+  onActivatePane: (paneId: string) => void;
   onToggleMaximize?: (paneId: string) => void;
   onOpenSettings: (pane: PaneInfo) => void;
   onDeletePane: (paneId: string) => void;
@@ -78,7 +71,6 @@ interface Props {
   onCreateDrawing: (paneId: string, kind: DrawingKind, data: DrawingData) => void;
   onUpdateDrawing: (drawingId: string, data: DrawingData) => void;
   onDeleteDrawing: (drawingId: string) => void;
-  onClearDrawings: (paneId: string) => void;
 }
 
 interface RulerState {
@@ -134,37 +126,6 @@ const TF_BUTTONS = [
   { label: '1H', sec: 3600 },
   { label: '4H', sec: 14400 },
   { label: '1D', sec: 86400 },
-];
-
-const PriceRangeIcon = () => (
-  <svg
-    width="19"
-    height="19"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="2"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-  >
-    <line x1="4" y1="5" x2="20" y2="5" />
-    <line x1="4" y1="19" x2="20" y2="19" />
-    <line x1="12" y1="19" x2="12" y2="5" />
-    <polyline points="9 8 12 5 15 8" />
-  </svg>
-);
-
-const DRAWING_TOOLS: Array<{ id: DrawingTool; label: string; icon: React.ReactNode }> = [
-  { id: 'cursor', label: 'Курсор', icon: <MousePointer2 size={19} /> },
-  { id: 'alert', label: 'Поставить алерт (клик/тап)', icon: <BellPlus size={19} /> },
-  { id: 'hline', label: 'Горизонтальный уровень', icon: <Minus size={19} /> },
-  { id: 'ray', label: 'Горизонтальный луч', icon: <ArrowRight size={19} /> },
-  { id: 'trendline', label: 'Линия тренда', icon: <TrendingUp size={19} /> },
-  { id: 'rect', label: 'Область (прямоугольник)', icon: <Square size={19} /> },
-  { id: 'price_range', label: 'Диапазон цен (измерение)', icon: <PriceRangeIcon /> },
-  { id: 'text', label: 'Текст', icon: <Type size={19} /> },
-  { id: 'marker_up', label: 'Значок вверх ▲', icon: <ArrowUp size={19} /> },
-  { id: 'marker_down', label: 'Значок вниз ▼', icon: <ArrowDown size={19} /> },
 ];
 
 function toChartLineStyle(style?: 'solid' | 'dashed' | 'dotted'): LineStyle {
@@ -246,8 +207,14 @@ export const SpreadChartPane: React.FC<Props> = ({
   alerts,
   drawings,
   theme,
+  activeTool,
+  magnetEnabled,
+  drawingsLocked,
+  isActivePane,
   isMaximized = false,
   canMaximize = false,
+  onSelectTool,
+  onActivatePane,
   onToggleMaximize,
   onOpenSettings,
   onDeletePane,
@@ -258,7 +225,6 @@ export const SpreadChartPane: React.FC<Props> = ({
   onCreateDrawing,
   onUpdateDrawing,
   onDeleteDrawing,
-  onClearDrawings,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -277,16 +243,6 @@ export const SpreadChartPane: React.FC<Props> = ({
 
   const [showAlertList, setShowAlertList] = useState(false);
   const [ruler, setRuler] = useState<RulerState | null>(null);
-  const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
-  const [magnetEnabled, setMagnetEnabled] = useState(false);
-  const lockStorageKey = `spread_mtf_drawings_locked_${pane.id}`;
-  const [drawingsLocked, setDrawingsLocked] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem(lockStorageKey) === '1';
-    } catch {
-      return false;
-    }
-  });
   const posBarStorageKey = `spread_mtf_pos_bar_${pane.id}`;
   const [showPosBar, setShowPosBar] = useState<boolean>(() => {
     try {
@@ -304,7 +260,6 @@ export const SpreadChartPane: React.FC<Props> = ({
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [stylingDrawing, setStylingDrawing] = useState<DrawingInfo | null>(null);
   const [stylingAlert, setStylingAlert] = useState<AlertInfo | null>(null);
-  const [confirmClearDrawings, setConfirmClearDrawings] = useState(false);
 
   const activeToolRef = useRef<DrawingTool>(activeTool);
   const magnetRef = useRef<boolean>(magnetEnabled);
@@ -317,6 +272,8 @@ export const SpreadChartPane: React.FC<Props> = ({
     onCreateDrawing,
     onUpdateDrawing,
     onDeleteDrawing,
+    onSelectTool,
+    onActivatePane,
   });
   cbRef.current = {
     onCreateAlert,
@@ -325,20 +282,14 @@ export const SpreadChartPane: React.FC<Props> = ({
     onCreateDrawing,
     onUpdateDrawing,
     onDeleteDrawing,
+    onSelectTool,
+    onActivatePane,
   };
   alertsRef.current = alerts;
   drawingsRef.current = drawings;
   activeToolRef.current = activeTool;
   magnetRef.current = magnetEnabled;
   drawingsLockedRef.current = drawingsLocked;
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(lockStorageKey, drawingsLocked ? '1' : '0');
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [lockStorageKey, drawingsLocked]);
 
   useEffect(() => {
     try {
@@ -369,13 +320,14 @@ export const SpreadChartPane: React.FC<Props> = ({
     return () => window.removeEventListener('mousedown', onDown);
   }, [pinnedFundingSym]);
 
-  // Clear preview if tool is switched back to cursor
+  // Clear preview if tool is switched back to cursor or another pane became active
   useEffect(() => {
-    if (activeTool === 'cursor') {
+    if (activeTool === 'cursor' || !isActivePane) {
       pendingAnchorRef.current = null;
       drawingsPrimitiveRef.current?.setPreview(null);
+      setPendingText(null);
     }
-  }, [activeTool]);
+  }, [activeTool, isActivePane]);
 
   // Escape cancels active drawing or context menu
   useEffect(() => {
@@ -385,8 +337,7 @@ export const SpreadChartPane: React.FC<Props> = ({
         drawingsPrimitiveRef.current?.setPreview(null);
         setPendingText(null);
         setContextMenu(null);
-        setConfirmClearDrawings(false);
-        setActiveTool('cursor');
+        cbRef.current.onSelectTool('cursor');
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -560,7 +511,7 @@ export const SpreadChartPane: React.FC<Props> = ({
         const coords = getChartCoords(e.clientX, e.clientY, false);
         if (!coords) return;
         cbRef.current.onCreateAlert(pane.id, coords.price, getAlertPreset());
-        setActiveTool('cursor');
+        cbRef.current.onSelectTool('cursor');
         return;
       }
 
@@ -575,7 +526,7 @@ export const SpreadChartPane: React.FC<Props> = ({
           t1: coords.time ?? Math.floor(Date.now() / 1000),
           p1: coords.price,
         });
-        setActiveTool('cursor');
+        cbRef.current.onSelectTool('cursor');
         return;
       }
 
@@ -588,7 +539,7 @@ export const SpreadChartPane: React.FC<Props> = ({
           t1: coords.time,
           p1: coords.price,
         });
-        setActiveTool('cursor');
+        cbRef.current.onSelectTool('cursor');
         return;
       }
 
@@ -598,7 +549,7 @@ export const SpreadChartPane: React.FC<Props> = ({
           t1: coords.time,
           p1: coords.price,
         });
-        setActiveTool('cursor');
+        cbRef.current.onSelectTool('cursor');
         return;
       }
 
@@ -631,7 +582,7 @@ export const SpreadChartPane: React.FC<Props> = ({
           t2: coords.time,
           p2: coords.price,
         });
-        setActiveTool('cursor');
+        cbRef.current.onSelectTool('cursor');
       }
     };
 
@@ -694,7 +645,7 @@ export const SpreadChartPane: React.FC<Props> = ({
         pendingAnchorRef.current = null;
         drawingsPrimitiveRef.current?.setPreview(null);
         setPendingText(null);
-        setActiveTool('cursor');
+        cbRef.current.onSelectTool('cursor');
         return;
       }
 
@@ -745,6 +696,7 @@ export const SpreadChartPane: React.FC<Props> = ({
 
     // Capture-phase mousedown: handles LMB drag of alerts/drawings AND MMB percentage ruler
     const handleMouseDownCapture = (e: MouseEvent) => {
+      cbRef.current.onActivatePane(pane.id);
       const series = candleSeriesRef.current;
       const chartInst = chartRef.current;
       if (!series || !chartInst) return;
@@ -1051,6 +1003,7 @@ export const SpreadChartPane: React.FC<Props> = ({
     };
 
     const handleTouchStart = (e: TouchEvent) => {
+      cbRef.current.onActivatePane(pane.id);
       if (e.touches.length !== 1) {
         clearTouchTimers();
         activeTouchSession = null;
@@ -1068,7 +1021,7 @@ export const SpreadChartPane: React.FC<Props> = ({
           const coords = getChartCoords(touch.clientX, touch.clientY, false);
           if (coords) {
             cbRef.current.onCreateAlert(pane.id, coords.price, getAlertPreset());
-            setActiveTool('cursor');
+            cbRef.current.onSelectTool('cursor');
           }
           return;
         }
@@ -1083,7 +1036,7 @@ export const SpreadChartPane: React.FC<Props> = ({
             t1: coords.time ?? Math.floor(Date.now() / 1000),
             p1: coords.price,
           });
-          setActiveTool('cursor');
+          cbRef.current.onSelectTool('cursor');
           return;
         }
 
@@ -1095,7 +1048,7 @@ export const SpreadChartPane: React.FC<Props> = ({
             t1: coords.time,
             p1: coords.price,
           });
-          setActiveTool('cursor');
+          cbRef.current.onSelectTool('cursor');
           return;
         }
 
@@ -1137,7 +1090,7 @@ export const SpreadChartPane: React.FC<Props> = ({
             t2: coords.time,
             p2: coords.price,
           });
-          setActiveTool('cursor');
+          cbRef.current.onSelectTool('cursor');
           activeTouchSession = null;
         }
         return;
@@ -1368,7 +1321,7 @@ export const SpreadChartPane: React.FC<Props> = ({
               t2: coords.time,
               p2: coords.price,
             });
-            setActiveTool('cursor');
+            cbRef.current.onSelectTool('cursor');
           }
         }
         return;
@@ -1672,7 +1625,7 @@ export const SpreadChartPane: React.FC<Props> = ({
       });
     }
     setPendingText(null);
-    setActiveTool('cursor');
+    onSelectTool('cursor');
   };
 
   const renderRuler = () => {
@@ -1717,7 +1670,7 @@ export const SpreadChartPane: React.FC<Props> = ({
   };
 
   return (
-    <div className="chart-pane">
+    <div className="chart-pane" onMouseDown={() => onActivatePane(pane.id)}>
       <div className="pane-header">
         <div className="pane-title-group">
           <span className="pane-pair">
@@ -1921,65 +1874,15 @@ export const SpreadChartPane: React.FC<Props> = ({
         </div>
       )}
 
-      <div className="pane-body">
-        <aside className="draw-toolbar" title="Инструменты рисования (ЛКМ — перетащить, ПКМ — удалить)">
-          {DRAWING_TOOLS.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              className={`draw-tool-btn ${activeTool === t.id ? 'active' : ''}`}
-              onClick={() => setActiveTool(t.id)}
-              title={t.label}
-            >
-              {t.icon}
-            </button>
-          ))}
-          <div className="draw-tool-divider" />
-          <button
-            type="button"
-            className={`draw-tool-btn ${magnetEnabled ? 'magnet-active' : ''}`}
-            onClick={() => setMagnetEnabled((v) => !v)}
-            title={
-              magnetEnabled
-                ? 'Магнит к OHLC свечей ВКЛ (кроме алертов)'
-                : 'Магнит к OHLC свечей ВЫКЛ (кроме алертов)'
-            }
-          >
-            <Magnet size={19} />
-          </button>
-          <button
-            type="button"
-            className={`draw-tool-btn ${drawingsLocked ? 'lock-active' : ''}`}
-            onClick={() => setDrawingsLocked((v) => !v)}
-            title={
-              drawingsLocked
-                ? 'Объекты рисования заблокированы (кроме алертов)'
-                : 'Заблокировать объекты рисования (кроме алертов)'
-            }
-          >
-            {drawingsLocked ? <Lock size={19} /> : <Unlock size={19} />}
-          </button>
-          {drawings.length > 0 && (
-            <button
-              type="button"
-              className="draw-tool-btn draw-tool-clear"
-              onClick={() => setConfirmClearDrawings(true)}
-              title={`Удалить все рисунки (${drawings.length})`}
-            >
-              <Trash2 size={19} />
-            </button>
-          )}
-        </aside>
-
-        <div className="pane-canvas-wrap">
-          <div
-            ref={containerRef}
-            className="pane-canvas"
-            style={{
-              cursor: activeTool !== 'cursor' ? 'crosshair' : hoverCursor,
-              touchAction: activeTool !== 'cursor' ? 'none' : 'auto',
-            }}
-          />
+      <div className="pane-canvas-wrap">
+        <div
+          ref={containerRef}
+          className="pane-canvas"
+          style={{
+            cursor: activeTool !== 'cursor' ? 'crosshair' : hoverCursor,
+            touchAction: activeTool !== 'cursor' ? 'none' : 'auto',
+          }}
+        />
           {renderRuler()}
 
           {snapshot?.funding && snapshot.funding.length > 0 && (
@@ -1994,6 +1897,58 @@ export const SpreadChartPane: React.FC<Props> = ({
                     ? activeCalc?.lots1 ?? minPos?.lots1 ?? 1
                     : activeCalc?.lots2 ?? minPos?.lots2 ?? 1
                   : 1;
+
+                let phaseTag = '18:50 мск';
+                let phaseSub = '';
+                switch (f.statusPhase) {
+                  case 'intraday_forecast':
+                    phaseTag = 'Прогноз 18:50';
+                    phaseSub = `(${f.forecastMinutes}/520м)${
+                      f.settledRubPerLot !== null ? ` · Вчера: ${formatSignedRubExact(f.settledRubPerLot)}` : ''
+                    }`;
+                    break;
+                  case 'intraday_waiting':
+                    phaseTag = f.hasSpotForecast ? 'Вчера 18:50' : 'Факт 18:50';
+                    phaseSub = f.hasSpotForecast ? '· ждём прогноз 10:00' : '· без онлайн-спота';
+                    break;
+                  case 'settled_today':
+                    phaseTag = 'Факт сегодня 18:50';
+                    phaseSub = '· След. завтра с 10:00';
+                    break;
+                  case 'settled_today_fri':
+                    phaseTag = 'Факт сегодня 18:50';
+                    phaseSub = '· След. в пн с 10:00';
+                    break;
+                  case 'overnight':
+                    phaseTag = 'Вчера 18:50';
+                    phaseSub = '· Прогноз с 10:00 мск';
+                    break;
+                  case 'overnight_mon':
+                    phaseTag = 'Факт пт 18:50';
+                    phaseSub = '· Прогноз с 10:00 мск';
+                    break;
+                  case 'weekend':
+                    phaseTag = 'Факт пт 18:50';
+                    phaseSub = '· Выходной, прогноз в пн 10:00';
+                    break;
+                }
+
+                const isSettledToday =
+                  f.statusPhase === 'settled_today' || f.statusPhase === 'settled_today_fri';
+
+                let cardForecastText = 'сбор минутных данных (от 3 мин)';
+                if (f.statusPhase === 'intraday_forecast' && f.forecastRubPerLot !== null) {
+                  cardForecastText = `${formatSignedRubExact(f.forecastRubPerLot)}/лот (${f.forecastMinutes} из 520 мин)`;
+                } else if (f.statusPhase === 'settled_today') {
+                  cardForecastText = 'клиринг завершён, новый с 10:00 завтра';
+                } else if (f.statusPhase === 'settled_today_fri' || f.statusPhase === 'weekend') {
+                  cardForecastText = 'следующий прогноз с 10:00 мск в пн';
+                } else if (f.statusPhase === 'overnight' || f.statusPhase === 'overnight_mon') {
+                  cardForecastText = 'начнётся в 10:00 мск';
+                } else if (!f.hasSpotForecast) {
+                  cardForecastText = 'нет прямого спот-индикатора на MOEX';
+                }
+
                 return (
                   <div
                     key={`${f.legIndex}-${f.symbol}`}
@@ -2010,7 +1965,8 @@ export const SpreadChartPane: React.FC<Props> = ({
                       }}
                     >
                       <span className="funding-pill-label">
-                        Фандинг <strong>{f.symbol}</strong> ({f.isForecastActive ? 'прогноз 18:50 мск' : '18:50 мск'}):
+                        Фандинг <strong>{f.symbol}</strong> ·{' '}
+                        <span className={f.isForecastActive ? 'funding-phase-live' : ''}>{phaseTag}</span>:
                       </span>{' '}
                       <span className="funding-pill-val">
                         {formatSignedRubExact(primaryClean)}/лот ({formatSignedPct(f.primaryPct)})
@@ -2023,6 +1979,7 @@ export const SpreadChartPane: React.FC<Props> = ({
                       <span className={shortRub > 0 ? 'fund-pos' : shortRub < 0 ? 'fund-neg' : ''}>
                         Шорт {formatSignedRubExact(shortRub)}
                       </span>
+                      {phaseSub && <span className="funding-pill-sub"> {phaseSub}</span>}
                     </button>
 
                     {isCardOpen && (
@@ -2040,21 +1997,23 @@ export const SpreadChartPane: React.FC<Props> = ({
                           </span>
                         </div>
                         <div className="funding-card-row">
-                          <span>Прогноз сегодня (18:50):</span>
-                          <span>
-                            {f.forecastRubPerLot !== null
-                              ? `${formatSignedRubExact(f.forecastRubPerLot)}/лот (${f.forecastMinutes} из 520 мин)`
-                              : 'вне дневной сессии / нет спота'}
-                          </span>
+                          <span>{isSettledToday ? 'Следующий прогноз (18:50):' : 'Прогноз сегодня (18:50):'}</span>
+                          <span>{cardForecastText}</span>
                         </div>
                         <div className="funding-card-row">
-                          <span>Прошлый клиринг (18:50):</span>
+                          <span>{isSettledToday ? 'Факт сегодня (18:50):' : 'Прошлый клиринг (18:50):'}</span>
                           <span>
                             {f.settledRubPerLot !== null
                               ? `${formatSignedRubExact(f.settledRubPerLot)}/лот${f.settledDate ? ` (${f.settledDate})` : ''}`
                               : 'н/д'}
                           </span>
                         </div>
+                        {isSettledToday && f.prevSettledRubPerLot !== null && (
+                          <div className="funding-card-row">
+                            <span>Предыдущий клиринг:</span>
+                            <span>{formatSignedRubExact(f.prevSettledRubPerLot)}/лот</span>
+                          </div>
+                        )}
                         {f.totalDays10d > 0 && f.avg10dRubPerLot !== null && (
                           <div className="funding-card-row">
                             <span>Средний за {f.totalDays10d} дн.:</span>
@@ -2090,7 +2049,7 @@ export const SpreadChartPane: React.FC<Props> = ({
                     commitTextDrawing();
                   } else if (e.key === 'Escape') {
                     setPendingText(null);
-                    setActiveTool('cursor');
+                    onSelectTool('cursor');
                   }
                 }}
                 placeholder="Текст заметки + Enter"
@@ -2246,7 +2205,6 @@ export const SpreadChartPane: React.FC<Props> = ({
               </tbody>
             </table>
           )}
-        </div>
       </div>
 
       {stylingDrawing && (
@@ -2264,47 +2222,6 @@ export const SpreadChartPane: React.FC<Props> = ({
           onClose={() => setStylingAlert(null)}
           onSave={(alertId, style) => onUpdateAlert(alertId, { style })}
         />
-      )}
-
-      {confirmClearDrawings && (
-        <div className="modal-backdrop" onClick={() => setConfirmClearDrawings(false)}>
-          <div className="modal-card modal-card-sm" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h3>Удалить все рисунки?</h3>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => setConfirmClearDrawings(false)}
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="modal-body">
-              <p className="confirm-text">
-                Будут удалены все нарисованные элементы ({drawings.length}) на текущем графике.
-              </p>
-              <div className="modal-footer">
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setConfirmClearDrawings(false)}
-                >
-                  Отмена
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  onClick={() => {
-                    onClearDrawings(pane.id);
-                    setConfirmClearDrawings(false);
-                  }}
-                >
-                  Удалить все
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
       )}
     </div>
   );

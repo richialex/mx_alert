@@ -69,7 +69,9 @@ class UpdateTelegramIdRequest(BaseModel):
 
 
 class LayoutUpdateRequest(BaseModel):
-    layout: str = Field(pattern="^(1x1|2x1|2x2|3x2)$")
+    layout: str = Field(
+        pattern="^(1x1|2x1|1x2|3x1|1x3|3-left|3-top|2x2|4x1|1x4|4-left|5-3top2bot|3x2|2x3)$"
+    )
 
 
 class AlertStyle(BaseModel):
