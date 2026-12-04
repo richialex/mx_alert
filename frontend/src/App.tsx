@@ -91,25 +91,29 @@ function upsertTimePoint<T extends { time: number }>(arr: T[], pt: T | undefined
   return arr;
 }
 
+const EMPTY_ALERTS: AlertInfo[] = [];
+const EMPTY_DRAWINGS: DrawingInfo[] = [];
+
 function mergePaneTick(prev: SpreadSnapshot | undefined, tick: PaneTickPayload): SpreadSnapshot | undefined {
   if (!prev || !tick.candle) return prev;
-  const candles = upsertTimePoint(prev.candles, tick.candle);
+  const cap = Math.max(2000, prev.candles.length + 2);
+  const candles = upsertTimePoint(prev.candles, tick.candle, cap);
   const exitCandles = tick.exitCandle
-    ? upsertTimePoint(prev.exitCandles ?? [], tick.exitCandle)
+    ? upsertTimePoint(prev.exitCandles ?? [], tick.exitCandle, cap)
     : prev.exitCandles;
   const bbMain = {
-    u1: upsertTimePoint(prev.bbMain.u1, tick.bbMain.u1),
-    l1: upsertTimePoint(prev.bbMain.l1, tick.bbMain.l1),
-    u2: upsertTimePoint(prev.bbMain.u2, tick.bbMain.u2),
-    l2: upsertTimePoint(prev.bbMain.l2, tick.bbMain.l2),
-    u3: upsertTimePoint(prev.bbMain.u3, tick.bbMain.u3),
-    l3: upsertTimePoint(prev.bbMain.l3, tick.bbMain.l3),
-    mid: upsertTimePoint(prev.bbMain.mid, tick.bbMain.mid),
+    u1: upsertTimePoint(prev.bbMain.u1, tick.bbMain.u1, cap),
+    l1: upsertTimePoint(prev.bbMain.l1, tick.bbMain.l1, cap),
+    u2: upsertTimePoint(prev.bbMain.u2, tick.bbMain.u2, cap),
+    l2: upsertTimePoint(prev.bbMain.l2, tick.bbMain.l2, cap),
+    u3: upsertTimePoint(prev.bbMain.u3, tick.bbMain.u3, cap),
+    l3: upsertTimePoint(prev.bbMain.l3, tick.bbMain.l3, cap),
+    mid: upsertTimePoint(prev.bbMain.mid, tick.bbMain.mid, cap),
   };
   const htfBasis = {
-    tf1: upsertTimePoint(prev.htfBasis.tf1, tick.htfBasis.tf1),
-    tf2: upsertTimePoint(prev.htfBasis.tf2, tick.htfBasis.tf2),
-    tf3: upsertTimePoint(prev.htfBasis.tf3, tick.htfBasis.tf3),
+    tf1: upsertTimePoint(prev.htfBasis.tf1, tick.htfBasis.tf1, cap),
+    tf2: upsertTimePoint(prev.htfBasis.tf2, tick.htfBasis.tf2, cap),
+    tf3: upsertTimePoint(prev.htfBasis.tf3, tick.htfBasis.tf3, cap),
   };
   let htfCandles = prev.htfCandles.slice();
   for (const hc of tick.htfCandles) {
@@ -118,7 +122,7 @@ function mergePaneTick(prev: SpreadSnapshot | undefined, tick: PaneTickPayload):
     else htfCandles.push(hc);
   }
   const bgSignals = tick.bgSignal
-    ? upsertTimePoint(prev.bgSignals, tick.bgSignal)
+    ? upsertTimePoint(prev.bgSignals, tick.bgSignal, cap)
     : prev.bgSignals.length > 0 && prev.bgSignals[prev.bgSignals.length - 1].time === tick.candle.time
     ? prev.bgSignals.slice(0, -1)
     : prev.bgSignals;
@@ -182,6 +186,8 @@ export function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
   const inFlightPanesRef = useRef<Set<string>>(new Set());
+  const pendingTicksRef = useRef<Map<string, PaneTickPayload>>(new Map());
+  const tickRafRef = useRef<number | null>(null);
 
   useEffect(() => {
     const mq = window.matchMedia('(max-width: 768px)');
@@ -337,10 +343,26 @@ export function App() {
           if (msg.type === 'pane_update') {
             setSnapshots((prev) => ({ ...prev, [msg.paneId]: msg.snapshot }));
           } else if (msg.type === 'pane_tick') {
-            setSnapshots((prev) => {
-              const merged = mergePaneTick(prev[msg.paneId], msg.tick);
-              return merged ? { ...prev, [msg.paneId]: merged } : prev;
-            });
+            pendingTicksRef.current.set(msg.paneId, msg.tick);
+            if (tickRafRef.current === null) {
+              tickRafRef.current = window.requestAnimationFrame(() => {
+                tickRafRef.current = null;
+                const batch = pendingTicksRef.current;
+                if (batch.size === 0) return;
+                pendingTicksRef.current = new Map();
+                setSnapshots((prev) => {
+                  let next: Record<string, SpreadSnapshot> | null = null;
+                  for (const [pid, tick] of batch.entries()) {
+                    const merged = mergePaneTick(prev[pid], tick);
+                    if (merged && merged !== prev[pid]) {
+                      if (!next) next = { ...prev };
+                      next[pid] = merged;
+                    }
+                  }
+                  return next ?? prev;
+                });
+              });
+            }
           } else if (msg.type === 'alert_created') {
             const created: AlertInfo = msg.alert;
             setAlerts((prev) => (prev.some((a) => a.id === created.id) ? prev : [...prev, created]));
@@ -373,6 +395,11 @@ export function App() {
       closed = true;
       if (pingTimer) window.clearInterval(pingTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (tickRafRef.current !== null) {
+        window.cancelAnimationFrame(tickRafRef.current);
+        tickRafRef.current = null;
+      }
+      pendingTicksRef.current.clear();
       wsRef.current?.close();
     };
   }, [user, pushToast]);
@@ -453,11 +480,23 @@ export function App() {
     }
   };
 
-  const handleChangeTf = async (paneId: string, baseTfSec: number) => {
+  const handleChangeTf = useCallback(async (paneId: string, baseTfSec: number) => {
     const res = await api.updatePaneConfig(paneId, { base_tf_sec: baseTfSec });
     setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
     setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
-  };
+  }, []);
+
+  const handleToggleBidAsk = useCallback(async (paneId: string, showBidAsk: boolean) => {
+    const res = await api.updatePaneConfig(paneId, { show_bid_ask: showBidAsk });
+    setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
+    setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
+  }, []);
+
+  const handleLoadMoreHistory = useCallback(async (paneId: string, beforeTs: number): Promise<boolean> => {
+    const res = await api.loadMoreHistory(paneId, beforeTs);
+    setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
+    return res.hasMore;
+  }, []);
 
   const handleSaveSettings = async (paneId: string, config: SpreadConfig) => {
     const res = await api.updatePaneConfig(paneId, config);
@@ -468,39 +507,45 @@ export function App() {
     }
   };
 
-  const handleCreateAlert = async (paneId: string, price: number, style?: AlertStyle) => {
-    const res = await api.createAlert(paneId, price, style);
-    setAlerts((prev) => (prev.some((a) => a.id === res.alert.id) ? prev : [...prev, res.alert]));
-    pushToast('Алерт установлен', `Уровень ${res.alert.price.toFixed(4)} сохранён (ПКМ — стиль / удалить, ЛКМ — подвинуть)`, 'info');
-  };
+  const handleCreateAlert = useCallback(
+    async (paneId: string, price: number, style?: AlertStyle, triggerSource?: AlertTriggerSource) => {
+      const res = await api.createAlert(paneId, price, style, triggerSource);
+      setAlerts((prev) => (prev.some((a) => a.id === res.alert.id) ? prev : [...prev, res.alert]));
+      pushToast('Алерт установлен', `Уровень ${res.alert.price.toFixed(4)} сохранён (ПКМ — стиль / удалить, ЛКМ — подвинуть)`, 'info');
+    },
+    [pushToast],
+  );
 
-  const handleUpdateAlert = async (
-    alertId: string,
-    update: { price?: number; style?: AlertStyle; trigger_source?: AlertTriggerSource },
-  ) => {
-    const res = await api.updateAlert(alertId, update);
-    setAlerts((prev) => prev.map((a) => (a.id === res.alert.id ? res.alert : a)));
-  };
+  const handleUpdateAlert = useCallback(
+    async (
+      alertId: string,
+      update: { price?: number; style?: AlertStyle; trigger_source?: AlertTriggerSource },
+    ) => {
+      const res = await api.updateAlert(alertId, update);
+      setAlerts((prev) => prev.map((a) => (a.id === res.alert.id ? res.alert : a)));
+    },
+    [],
+  );
 
-  const handleDeleteAlert = async (alertId: string) => {
+  const handleDeleteAlert = useCallback(async (alertId: string) => {
     await api.deleteAlert(alertId);
     setAlerts((prev) => prev.filter((a) => a.id !== alertId));
-  };
+  }, []);
 
-  const handleCreateDrawing = async (paneId: string, kind: DrawingKind, data: DrawingData) => {
+  const handleCreateDrawing = useCallback(async (paneId: string, kind: DrawingKind, data: DrawingData) => {
     const res = await api.createDrawing(paneId, kind, data);
     setDrawings((prev) => [...prev, res.drawing]);
-  };
+  }, []);
 
-  const handleUpdateDrawing = async (drawingId: string, data: DrawingData) => {
+  const handleUpdateDrawing = useCallback(async (drawingId: string, data: DrawingData) => {
     const res = await api.updateDrawing(drawingId, data);
     setDrawings((prev) => prev.map((d) => (d.id === res.drawing.id ? res.drawing : d)));
-  };
+  }, []);
 
-  const handleDeleteDrawing = async (drawingId: string) => {
+  const handleDeleteDrawing = useCallback(async (drawingId: string) => {
     await api.deleteDrawing(drawingId);
     setDrawings((prev) => prev.filter((d) => d.id !== drawingId));
-  };
+  }, []);
 
   const handleClearDrawings = async (paneId: string) => {
     await api.clearPaneDrawings(paneId);
@@ -557,6 +602,52 @@ export function App() {
       ? 'grid-1x1'
       : 'grid-mobile-all'
     : `grid-${layout}`;
+
+  const alertsByPane = useMemo(() => {
+    const map = new Map<string, AlertInfo[]>();
+    for (const a of alerts) {
+      const list = map.get(a.paneId);
+      if (list) list.push(a);
+      else map.set(a.paneId, [a]);
+    }
+    return map;
+  }, [alerts]);
+
+  const drawingsByPane = useMemo(() => {
+    const map = new Map<string, DrawingInfo[]>();
+    for (const d of drawings) {
+      const list = map.get(d.paneId);
+      if (list) list.push(d);
+      else map.set(d.paneId, [d]);
+    }
+    return map;
+  }, [drawings]);
+
+  const handleToggleMaximize = useCallback(
+    (id: string) => setMaximizedPaneId((prev) => (prev === id ? null : id)),
+    [],
+  );
+  const handleQuickEditPair = useCallback(
+    (p: PaneInfo) => setEditingPane({ pane: p, pairOnly: true }),
+    [],
+  );
+  const handleOpenSettings = useCallback(
+    (p: PaneInfo) => setEditingPane({ pane: p, pairOnly: false }),
+    [],
+  );
+  const handleRequestDeletePane = useCallback((paneId: string) => {
+    setPanes((curr) => {
+      const target = curr.find((p) => p.id === paneId) ?? null;
+      if (target) setConfirmClosePane(target);
+      return curr;
+    });
+  }, []);
+  const handleDragStartPane = useCallback((id: string) => setDraggingPaneId(id), []);
+  const handleDragOverSlot = useCallback((idx: number) => setDragOverSlot(idx), []);
+  const handleDragEndPane = useCallback(() => {
+    setDraggingPaneId(null);
+    setDragOverSlot(null);
+  }, []);
 
   const canDragPanes = slots.length > 1 && !maximizedPane && !useMobileTabs;
 
@@ -639,8 +730,8 @@ export function App() {
                 pane={pane}
                 slotIndex={slotIndex}
                 snapshot={snapshots[pane.id]}
-                alerts={alerts.filter((a) => a.paneId === pane.id)}
-                drawings={drawings.filter((d) => d.paneId === pane.id)}
+                alerts={alertsByPane.get(pane.id) ?? EMPTY_ALERTS}
+                drawings={drawingsByPane.get(pane.id) ?? EMPTY_DRAWINGS}
                 theme={theme}
                 activeTool={activeTool}
                 magnetEnabled={magnetEnabled}
@@ -653,27 +744,23 @@ export function App() {
                 isDragOver={dragOverSlot === slotIndex && draggingPaneId !== pane.id}
                 onSelectTool={setActiveTool}
                 onActivatePane={setActivePaneId}
-                onToggleMaximize={(id) => setMaximizedPaneId((prev) => (prev === id ? null : id))}
-                onQuickEditPair={(p) => setEditingPane({ pane: p, pairOnly: true })}
-                onOpenSettings={(p) => setEditingPane({ pane: p, pairOnly: false })}
-                onDeletePane={(paneId) => {
-                  const target = panes.find((p) => p.id === paneId) ?? null;
-                  if (target) setConfirmClosePane(target);
-                }}
+                onToggleMaximize={handleToggleMaximize}
+                onQuickEditPair={handleQuickEditPair}
+                onOpenSettings={handleOpenSettings}
+                onDeletePane={handleRequestDeletePane}
                 onChangeTf={handleChangeTf}
+                onToggleBidAsk={handleToggleBidAsk}
+                onLoadMoreHistory={handleLoadMoreHistory}
                 onCreateAlert={handleCreateAlert}
                 onUpdateAlert={handleUpdateAlert}
                 onDeleteAlert={handleDeleteAlert}
                 onCreateDrawing={handleCreateDrawing}
                 onUpdateDrawing={handleUpdateDrawing}
                 onDeleteDrawing={handleDeleteDrawing}
-                onDragStartPane={(id) => setDraggingPaneId(id)}
-                onDragOverSlot={(idx) => setDragOverSlot(idx)}
+                onDragStartPane={handleDragStartPane}
+                onDragOverSlot={handleDragOverSlot}
                 onDropOnSlot={handleReorderPane}
-                onDragEndPane={() => {
-                  setDraggingPaneId(null);
-                  setDragOverSlot(null);
-                }}
+                onDragEndPane={handleDragEndPane}
               />
             ) : (
               <div

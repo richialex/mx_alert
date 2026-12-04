@@ -183,10 +183,11 @@ class AlorProvider(MarketDataProvider):
         tf_sec: int,
         bars_count: int = 1200,
         from_ts: int | None = None,
+        to_ts: int | None = None,
     ) -> list[Bar]:
         meta = self._registry.resolve(symbol)
         code, board = meta.alor_code, meta.board
-        to_ts = int(time.time()) + 60
+        end_ts = int(to_ts) if to_ts is not None else (int(time.time()) + 60)
 
         if tf_sec >= 86400:
             lookback = max(bars_count * 86400 * 2, 730 * 86400)
@@ -203,19 +204,19 @@ class AlorProvider(MarketDataProvider):
 
         if from_ts is not None:
             chunk_bars, prev_ts = await self._fetch_history_chunk(
-                symbol, code, board, tf_sec, from_ts, to_ts
+                symbol, code, board, tf_sec, from_ts, end_ts
             )
             for b in chunk_bars:
                 bars_by_time[b.time] = b
-            if prev_ts and prev_ts > from_ts and prev_ts < to_ts:
+            if prev_ts and prev_ts > from_ts and prev_ts < end_ts:
                 extra_bars, _ = await self._fetch_history_chunk(
                     symbol, code, board, tf_sec, from_ts, prev_ts + 1
                 )
                 for b in extra_bars:
                     bars_by_time[b.time] = b
         else:
-            current_to = to_ts
-            current_from = to_ts - lookback
+            current_to = end_ts
+            current_from = end_ts - lookback
             for _ in range(4):
                 chunk_bars, prev_ts = await self._fetch_history_chunk(
                     symbol, code, board, tf_sec, current_from, current_to
@@ -228,6 +229,8 @@ class AlorProvider(MarketDataProvider):
                 current_from = current_to - lookback
 
         ordered = [bars_by_time[t] for t in sorted(bars_by_time)]
+        if to_ts is not None:
+            ordered = [b for b in ordered if b.time < to_ts]
         if len(ordered) > bars_count:
             ordered = ordered[-bars_count:]
         return ordered

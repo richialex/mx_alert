@@ -74,6 +74,7 @@ def default_pane_config(
         "mtf_alert_lvl1": True,
         "mtf_alert_lvl2": True,
         "mtf_alert_lvl3": True,
+        "show_bid_ask": True,
     }
 
 

@@ -74,6 +74,10 @@ export const api = {
     }),
   getPaneSnapshot: (paneId: string) =>
     request<{ pane: PaneInfo; snapshot: SpreadSnapshot }>(`/api/panes/${paneId}/snapshot`),
+  loadMoreHistory: (paneId: string, beforeTs: number) =>
+    request<{ snapshot: SpreadSnapshot; hasMore: boolean }>(
+      `/api/panes/${paneId}/history-more?before=${beforeTs}`,
+    ),
   createPane: (payload: {
     mode: PaneMode;
     instrument1: string;

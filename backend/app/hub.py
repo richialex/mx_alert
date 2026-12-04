@@ -73,6 +73,7 @@ class SpreadHub:
         self._stream_panes: dict[tuple[str, int], set[str]] = defaultdict(set)
         self._pane_streams: dict[str, set[tuple[str, int]]] = defaultdict(set)
         self._snapshots: dict[str, dict[str, Any]] = {}
+        self._pane_max_bars: dict[str, int] = {}
         self._last_mtf_closed_bar: dict[str, int] = {}
         self._ws_clients: dict[str, set[WebSocket]] = defaultdict(set)
         self._dirty_panes: set[str] = set()
@@ -437,6 +438,7 @@ class SpreadHub:
                         self._pair_quote_bars.pop(old_pk, None)
                         self._pair_cfgs.pop(old_pk, None)
                 self._snapshots.pop(pane_id, None)
+                self._pane_max_bars.pop(pane_id, None)
                 self._last_mtf_closed_bar.pop(pane_id, None)
             for sym, tf in to_unsubscribe:
                 await self._provider.unsubscribe(sym, tf)
@@ -447,6 +449,57 @@ class SpreadHub:
         if pane.id in self._snapshots:
             return self._snapshots[pane.id]
         return await self.sync_pane_subscriptions(pane)
+
+    async def load_more_history(
+        self,
+        pane: PaneRecord,
+        before_ts: int,
+        extra_bars: int = 1500,
+    ) -> tuple[dict[str, Any], bool]:
+        await self.ensure_pane_ready(pane)
+        cfg = SpreadConfig.from_dict(pane.config)
+        if cfg.mode == "single":
+            needed = [(cfg.instrument1.strip().upper(), cfg.base_tf_sec)]
+        else:
+            needed = [
+                (cfg.instrument1.strip().upper(), cfg.base_tf_sec),
+                (cfg.instrument2.strip().upper(), cfg.base_tf_sec),
+            ]
+
+        older_by_key: dict[tuple[str, int], list[Bar]] = {}
+        for sym, tf in needed:
+            try:
+                older = await self._provider.get_history(sym, tf, bars_count=extra_bars, to_ts=before_ts)
+            except Exception as exc:
+                logger.warning("Failed loading older history for (%s, %s): %s", sym, tf, exc)
+                older = []
+            if older:
+                older_by_key[(sym, tf)] = older
+                if self._candle_cache is not None:
+                    await asyncio.to_thread(
+                        self._candle_cache.upsert_bars_batch, {(sym, tf): older}, prune=False
+                    )
+
+        async with self._lock:
+            for key, older in older_by_key.items():
+                existing = self._bars.get(key, [])
+                merged_map: dict[int, Bar] = {b.time: b for b in existing}
+                for b in older:
+                    merged_map[b.time] = b
+                merged = [merged_map[t] for t in sorted(merged_map)]
+                if len(merged) > 15000:
+                    merged = merged[-15000:]
+                self._bars[key] = merged
+            default_max = 1000 if cfg.base_tf_sec >= 14400 else 2000
+            prev_max = self._pane_max_bars.get(pane.id, default_max)
+            next_max = min(12000, prev_max + extra_bars)
+            self._pane_max_bars[pane.id] = next_max
+            snapshot = self._recompute_pane_locked(pane)
+            candles = snapshot.get("candles") or []
+            new_oldest = int(candles[0]["time"]) if candles else before_ts
+            has_more = (new_oldest < before_ts) and (next_max < 12000)
+
+        return snapshot, has_more
 
     def _live_bid_ask_locked(self, cfg: SpreadConfig) -> dict[str, float] | None:
         if cfg.mode == "single":
@@ -460,10 +513,12 @@ class SpreadHub:
 
     def _recompute_pane_locked(self, pane: PaneRecord) -> dict[str, Any]:
         cfg = SpreadConfig.from_dict(pane.config)
+        default_max = 1000 if cfg.base_tf_sec >= 14400 else 2000
+        max_out = self._pane_max_bars.get(pane.id, default_max)
         b1 = self._bars.get((cfg.instrument1.strip().upper(), cfg.base_tf_sec), [])
         if cfg.mode == "single":
             funding = self._funding_monitor.build_pane_funding(cfg, b1[-1].close if b1 else None, None)
-            snapshot = compute_single_snapshot(b1, cfg, funding=funding)
+            snapshot = compute_single_snapshot(b1, cfg, max_output_bars=max_out, funding=funding)
         else:
             b2 = self._bars.get((cfg.instrument2.strip().upper(), cfg.base_tf_sec), [])
             m1 = self._lot_registry.resolve(cfg.instrument1)
@@ -478,6 +533,7 @@ class SpreadHub:
                 b1,
                 b2,
                 cfg,
+                max_output_bars=max_out,
                 lot_size1=m1.lot_size,
                 lot_size2=m2.lot_size,
                 value_mult1=m1.value_multiplier,
@@ -624,10 +680,10 @@ class SpreadHub:
                 for alert in active_alerts:
                     if alert.trigger_source == "entry":
                         check_px = entry_px
-                        src_label = " (Вход)"
+                        src_label = " (Купить)"
                     elif alert.trigger_source == "exit":
                         check_px = exit_px
-                        src_label = " (Выход)"
+                        src_label = " (Продать)"
                     else:
                         check_px = mid_px
                         src_label = ""
@@ -676,8 +732,8 @@ class SpreadHub:
                 series[-1] = bar
             elif not series or bar.time > series[-1].time:
                 series.append(bar)
-                if len(series) > 7000:
-                    del series[: len(series) - 7000]
+                if len(series) > 15000:
+                    del series[: len(series) - 15000]
             else:
                 replaced = False
                 for i in range(len(series) - 1, -1, -1):
@@ -755,7 +811,7 @@ class SpreadHub:
 
     async def _flush_loop(self) -> None:
         while not self._closed:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.75)
             if self._closed or not self._dirty_panes:
                 continue
 

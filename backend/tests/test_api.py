@@ -1021,7 +1021,7 @@ def test_bid_ask_quote_recording_and_three_mode_alerts(tmp_path: Path):
         # Raise ask1 to 203.0 -> entry=203.0, exit=198.0198, mid=200.5099 -> ONLY a_entry fires!
         await hub._on_quote(Quote(symbol="TATN", bid=200.0, ask=203.0, ts=q_ts + 2))
         assert len(notifier.sent) == 1
-        assert "(Вход)" in notifier.sent[0][1]
+        assert "(Купить)" in notifier.sent[0][1]
 
         # Raise bid1 to 201.5, ask1 to 203.5 -> entry=203.5, exit=199.505, mid=201.5025 -> a_mid fires!
         await hub._on_quote(Quote(symbol="TATN", bid=201.5, ask=203.5, ts=q_ts + 4))
@@ -1030,7 +1030,7 @@ def test_bid_ask_quote_recording_and_three_mode_alerts(tmp_path: Path):
         # Drop bid1 to 198.0 -> exit=198/101*100=196.0396 -> a_exit fires!
         await hub._on_quote(Quote(symbol="TATN", bid=198.0, ask=200.0, ts=q_ts + 6))
         assert len(notifier.sent) == 3
-        assert "(Выход)" in notifier.sent[2][1]
+        assert "(Продать)" in notifier.sent[2][1]
 
         # Flush dirty quote bars to SQLite cache and verify persistence
         await hub._flush_dirty_bars_to_cache()
@@ -1045,3 +1045,34 @@ def test_bid_ask_quote_recording_and_three_mode_alerts(tmp_path: Path):
         db.close()
 
     asyncio.run(scenario())
+
+
+def test_load_more_history_endpoint(tmp_path: Path):
+    settings = Settings(
+        data_provider="mock",
+        dev_auth_bypass=True,
+        allowed_telegram_ids="",
+        telegram_bot_token="",
+        simulate_live_ticks=False,
+        db_path=str(tmp_path / "history_more.db"),
+        session_secret="test-secret",
+    )
+    provider = MoexIssProvider(simulate_live=False, force_mock=True)
+    app = create_app(settings_override=settings, provider_override=provider)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/dev", json={"username": "alex", "telegram_id": 555777}).status_code == 200
+        r_create = client.post("/api/panes", json={"mode": "single", "instrument1": "SBER", "base_tf_sec": 60})
+        assert r_create.status_code == 200
+        pane_id = r_create.json()["pane"]["id"]
+        initial_candles = r_create.json()["snapshot"]["candles"]
+        assert len(initial_candles) > 100
+        old_oldest = initial_candles[0]["time"]
+
+        r_more = client.get(f"/api/panes/{pane_id}/history-more?before={old_oldest}")
+        assert r_more.status_code == 200
+        body = r_more.json()
+        new_candles = body["snapshot"]["candles"]
+        assert len(new_candles) > len(initial_candles)
+        assert new_candles[0]["time"] < old_oldest
+        assert body["hasMore"] is True

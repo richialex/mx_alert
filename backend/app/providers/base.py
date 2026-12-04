@@ -58,6 +58,7 @@ class MarketDataProvider(ABC):
         tf_sec: int,
         bars_count: int = 1200,
         from_ts: int | None = None,
+        to_ts: int | None = None,
     ) -> list[Bar]:
         """Return historical bars sorted ascending by `time` (UNIX seconds)."""
 

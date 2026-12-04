@@ -7,6 +7,7 @@ import math
 import random
 import time
 from datetime import datetime, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -88,7 +89,12 @@ def _aggregate_bars(bars: list[Bar], tf_sec: int) -> list[Bar]:
     return [buckets[t] for t in sorted(buckets)]
 
 
-def generate_synthetic_history(symbol: str, tf_sec: int, bars_count: int = 1200) -> list[Bar]:
+def generate_synthetic_history(
+    symbol: str,
+    tf_sec: int,
+    bars_count: int = 1200,
+    end_ts: int | None = None,
+) -> list[Bar]:
     """Deterministic correlated synthetic history when MOEX ISS is unreachable."""
     code, _ = _clean_symbol(symbol)
     if "-" in code:
@@ -101,7 +107,7 @@ def generate_synthetic_history(symbol: str, tf_sec: int, bars_count: int = 1200)
         root = code
     base_price = BASE_PRICES.get(code, 100.0 + (sum(ord(c) for c in code) % 200))
 
-    now = int(time.time())
+    now = (int(end_ts) - tf_sec) if end_ts is not None else int(time.time())
     aligned_now = (now // tf_sec) * tf_sec
     start_ts = aligned_now - (bars_count - 1) * tf_sec
 
@@ -160,9 +166,18 @@ class MoexIssProvider(MarketDataProvider):
         self._closed = False
         self._rng = random.Random(42)
 
-    async def _fetch_iss_candles(self, symbol: str, interval: int, max_bars: int, days_back: int = 20) -> list[Bar]:
+    async def _fetch_iss_candles(
+        self,
+        symbol: str,
+        interval: int,
+        max_bars: int,
+        days_back: int = 20,
+        till_ts: int | None = None,
+    ) -> list[Bar]:
         meta = self._registry.resolve(symbol)
-        from_date = (datetime.now(MSK) - timedelta(days=days_back)).strftime("%Y-%m-%d")
+        till_dt = datetime.fromtimestamp(till_ts, tz=MSK) if till_ts is not None else datetime.now(MSK)
+        from_date = (till_dt - timedelta(days=days_back)).strftime("%Y-%m-%d")
+        till_date = till_dt.strftime("%Y-%m-%d") if till_ts is not None else None
         if meta.market_type == "futures":
             url = (
                 f"http://iss.moex.com/iss/engines/futures/markets/forts/"
@@ -176,15 +191,15 @@ class MoexIssProvider(MarketDataProvider):
         all_bars: dict[int, Bar] = {}
         start = 0
         for _ in range(12):
-            resp = await self._http.get(
-                url,
-                params={
-                    "interval": interval,
-                    "from": from_date,
-                    "iss.reverse": "true",
-                    "start": start,
-                },
-            )
+            iss_params: dict[str, Any] = {
+                "interval": interval,
+                "from": from_date,
+                "iss.reverse": "true",
+                "start": start,
+            }
+            if till_date is not None:
+                iss_params["till"] = till_date
+            resp = await self._http.get(url, params=iss_params)
             resp.raise_for_status()
             payload = resp.json()
             candles = payload.get("candles", {})
@@ -216,11 +231,13 @@ class MoexIssProvider(MarketDataProvider):
         tf_sec: int,
         bars_count: int = 1200,
         from_ts: int | None = None,
+        to_ts: int | None = None,
     ) -> list[Bar]:
         key = (symbol.upper(), tf_sec)
         if not self._force_mock:
             try:
-                delta_days = max(1, int((time.time() - from_ts) // 86400) + 2) if from_ts is not None else None
+                ref_ts = float(to_ts) if to_ts is not None else time.time()
+                delta_days = max(1, int((ref_ts - from_ts) // 86400) + 2) if from_ts is not None else None
                 if tf_sec >= 86400:
                     iss_interval = 24
                     days_back = delta_days if delta_days is not None else 730
@@ -233,30 +250,37 @@ class MoexIssProvider(MarketDataProvider):
                     iss_interval = 1
                     days_back = delta_days if delta_days is not None else 25
                     needed_raw = min(bars_count * max(1, tf_sec // 60), 6500)
-                raw = await self._fetch_iss_candles(symbol, iss_interval, needed_raw, days_back=days_back)
+                raw = await self._fetch_iss_candles(
+                    symbol, iss_interval, needed_raw, days_back=days_back, till_ts=to_ts
+                )
                 if raw:
                     bars = _aggregate_bars(raw, tf_sec)
                     if from_ts is not None:
                         bars = [b for b in bars if b.time >= from_ts]
+                    if to_ts is not None:
+                        bars = [b for b in bars if b.time < to_ts]
                     if len(bars) > bars_count:
                         bars = bars[-bars_count:]
                     if bars:
-                        self._latest[key] = Bar(
-                            time=bars[-1].time,
-                            open=bars[-1].open,
-                            high=bars[-1].high,
-                            low=bars[-1].low,
-                            close=bars[-1].close,
-                            volume=bars[-1].volume,
-                        )
+                        if to_ts is None:
+                            self._latest[key] = Bar(
+                                time=bars[-1].time,
+                                open=bars[-1].open,
+                                high=bars[-1].high,
+                                low=bars[-1].low,
+                                close=bars[-1].close,
+                                volume=bars[-1].volume,
+                            )
                         return bars
             except Exception as exc:
                 logger.info("MOEX ISS fetch fallback to synthetic for %s (%s): %s", symbol, tf_sec, exc)
 
-        bars = generate_synthetic_history(symbol, tf_sec, bars_count=bars_count)
+        bars = generate_synthetic_history(symbol, tf_sec, bars_count=bars_count, end_ts=to_ts)
         if from_ts is not None:
             bars = [b for b in bars if b.time >= from_ts]
-        if bars:
+        if to_ts is not None:
+            bars = [b for b in bars if b.time < to_ts]
+        if bars and to_ts is None:
             self._latest[key] = Bar(
                 time=bars[-1].time,
                 open=bars[-1].open,

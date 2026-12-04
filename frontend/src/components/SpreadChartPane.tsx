@@ -72,6 +72,8 @@ interface Props {
   onOpenSettings: (pane: PaneInfo) => void;
   onDeletePane: (paneId: string) => void;
   onChangeTf: (paneId: string, baseTfSec: number) => void;
+  onToggleBidAsk: (paneId: string, showBidAsk: boolean) => void;
+  onLoadMoreHistory: (paneId: string, beforeTs: number) => Promise<boolean>;
   onCreateAlert: (paneId: string, price: number, style?: AlertStyle, triggerSource?: AlertTriggerSource) => void;
   onUpdateAlert: (
     alertId: string,
@@ -215,7 +217,7 @@ function findNearestCandle(candles: OhlcPoint[], targetTs: number): OhlcPoint | 
   return cand;
 }
 
-export const SpreadChartPane: React.FC<Props> = ({
+export const SpreadChartPane: React.FC<Props> = React.memo(({
   pane,
   slotIndex,
   snapshot,
@@ -238,6 +240,8 @@ export const SpreadChartPane: React.FC<Props> = ({
   onOpenSettings,
   onDeletePane,
   onChangeTf,
+  onToggleBidAsk,
+  onLoadMoreHistory,
   onCreateAlert,
   onUpdateAlert,
   onDeleteAlert,
@@ -266,8 +270,17 @@ export const SpreadChartPane: React.FC<Props> = ({
   const drawingsRef = useRef<DrawingInfo[]>(drawings);
   const candlesRef = useRef<OhlcPoint[]>([]);
   const hasFittedRef = useRef<boolean>(false);
-  const lastRenderedRef = useRef<{ sig: string; count: number; lastTime: number } | null>(null);
+  const lastRenderedRef = useRef<{ sig: string; count: number; firstTime: number; lastTime: number } | null>(null);
+  const lastBidAskVisibleRef = useRef<boolean | null>(null);
+  const lastBidAskPricesRef = useRef<{ entry: number; exit: number } | null>(null);
+  const lastExitWasEmptyRef = useRef<boolean>(true);
+  const lastDrawingsCtxRef = useRef<{ count: number; lastTime: number; tf: number } | null>(null);
+  const loadingMoreRef = useRef<boolean>(false);
+  const hasMoreHistoryRef = useRef<boolean>(true);
+  const onLoadMoreHistoryRef = useRef(onLoadMoreHistory);
+  onLoadMoreHistoryRef.current = onLoadMoreHistory;
 
+  const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [showAlertList, setShowAlertList] = useState(false);
   const [ruler, setRuler] = useState<RulerState | null>(null);
   const posBarStorageKey = `spread_mtf_pos_bar_${pane.id}`;
@@ -442,12 +455,12 @@ export const SpreadChartPane: React.FC<Props> = ({
     });
 
     const exitSeries = chart.addCandlestickSeries({
-      upColor: 'rgba(239, 83, 80, 0.82)',
-      downColor: 'rgba(220, 38, 38, 0.82)',
+      upColor: 'rgba(239, 83, 80, 0.62)',
+      downColor: 'rgba(239, 83, 80, 0.26)',
       borderUpColor: '#ef5350',
-      borderDownColor: '#dc2626',
+      borderDownColor: '#ef5350',
       wickUpColor: '#ef5350',
-      wickDownColor: '#dc2626',
+      wickDownColor: '#ef5350',
       priceLineVisible: false,
       lastValueVisible: false,
       priceFormat: { type: 'price', precision: 3, minMove: 0.001 },
@@ -502,6 +515,32 @@ export const SpreadChartPane: React.FC<Props> = ({
       }
     });
     resizeObserver.observe(el);
+
+    const handleVisibleRangeChange = (range: { from: number; to: number } | null) => {
+      if (
+        !range ||
+        range.from >= 40 ||
+        loadingMoreRef.current ||
+        !hasMoreHistoryRef.current ||
+        candlesRef.current.length === 0
+      ) {
+        return;
+      }
+      const oldestTs = candlesRef.current[0].time;
+      loadingMoreRef.current = true;
+      setIsLoadingHistory(true);
+      onLoadMoreHistoryRef
+        .current(pane.id, oldestTs)
+        .then((hasMore) => {
+          hasMoreHistoryRef.current = hasMore;
+        })
+        .catch(() => {})
+        .finally(() => {
+          loadingMoreRef.current = false;
+          setIsLoadingHistory(false);
+        });
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(handleVisibleRangeChange);
 
     const snapToOhlc = (y: number, rawTime: number | null, rawPrice: number): { time: number | null; price: number } => {
       if (!magnetRef.current || rawTime === null) {
@@ -1517,10 +1556,15 @@ export const SpreadChartPane: React.FC<Props> = ({
       el.removeEventListener('touchend', handleTouchEnd, true);
       el.removeEventListener('touchcancel', handleTouchCancel, true);
       resizeObserver.disconnect();
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleVisibleRangeChange);
       priceLinesRef.current.clear();
       entryPriceLineRef.current = null;
       exitPriceLineRef.current = null;
       lastExitTimeRef.current = null;
+      lastBidAskVisibleRef.current = null;
+      lastBidAskPricesRef.current = null;
+      lastExitWasEmptyRef.current = true;
+      lastDrawingsCtxRef.current = null;
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
@@ -1585,7 +1629,46 @@ export const SpreadChartPane: React.FC<Props> = ({
     hasFittedRef.current = false;
     lastRenderedRef.current = null;
     lastExitTimeRef.current = null;
+    lastBidAskVisibleRef.current = null;
+    lastBidAskPricesRef.current = null;
+    lastExitWasEmptyRef.current = true;
+    lastDrawingsCtxRef.current = null;
+    hasMoreHistoryRef.current = true;
+    loadingMoreRef.current = false;
+    setIsLoadingHistory(false);
   }, [cfg.mode, cfg.instrument1, cfg.instrument2, cfg.base_tf_sec, cfg.spread_type, cfg.multiplier]);
+
+  // Apply BB / HTF line visibility & colors only when config changes (avoid per-tick applyOptions churn)
+  useEffect(() => {
+    const showSpreadOverlays = cfg.mode !== 'single';
+    const bb = bbRefs.current;
+    bb.u1?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line1 });
+    bb.l1?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line1 });
+    bb.u2?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line2 });
+    bb.l2?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line2 });
+    bb.u3?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line3 });
+    bb.l3?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line3 });
+    bb.mid?.applyOptions({ visible: showSpreadOverlays && cfg.show_main && cfg.show_mid });
+
+    const hb = htfBasisRefs.current;
+    hb.tf1?.applyOptions({ color: cfg.bcol1, visible: showSpreadOverlays && cfg.bb_t1 && cfg.show_mid });
+    hb.tf2?.applyOptions({ color: cfg.bcol2, visible: showSpreadOverlays && cfg.bb_t2 && cfg.show_mid });
+    hb.tf3?.applyOptions({ color: cfg.bcol3, visible: showSpreadOverlays && cfg.bb_t3 && cfg.show_mid });
+  }, [
+    cfg.mode,
+    cfg.main_col,
+    cfg.show_main,
+    cfg.line1,
+    cfg.line2,
+    cfg.line3,
+    cfg.show_mid,
+    cfg.bcol1,
+    cfg.bcol2,
+    cfg.bcol3,
+    cfg.bb_t1,
+    cfg.bb_t2,
+    cfg.bb_t3,
+  ]);
 
   // Update series data and colors on snapshot/config update (incremental when possible)
   useEffect(() => {
@@ -1602,7 +1685,7 @@ export const SpreadChartPane: React.FC<Props> = ({
             high: c.high,
             low: c.low,
             close: c.close,
-            color: c.close >= c.open ? '#14b8a6' : '#0d9488',
+            color: c.close >= c.open ? 'rgba(20, 184, 166, 0.78)' : 'rgba(20, 184, 166, 0.22)',
             borderColor: '#14b8a6',
             wickColor: '#14b8a6',
           }
@@ -1616,34 +1699,26 @@ export const SpreadChartPane: React.FC<Props> = ({
 
     candlesRef.current = snapshot.candles;
     const showSpreadOverlays = cfg.mode !== 'single';
-    const sig = `${cfg.mode}|${cfg.instrument1}|${cfg.instrument2}|${cfg.base_tf_sec}|${cfg.spread_type}|${cfg.multiplier}|${cfg.len1}|${cfg.len2}|${cfg.len3}|${cfg.mult1}|${cfg.mult2}|${cfg.mult3}|${cfg.tf1_sec}|${cfg.tf2_sec}|${cfg.tf3_sec}|${cfg.show1}|${cfg.show2}|${cfg.show3}|${cfg.line1}|${cfg.line2}|${cfg.line3}|${cfg.show_main}|${cfg.show_mid}|${cfg.bb_t1}|${cfg.bb_t2}|${cfg.bb_t3}`;
+    const sig = `${cfg.mode}|${cfg.instrument1}|${cfg.instrument2}|${cfg.base_tf_sec}|${cfg.spread_type}|${cfg.multiplier}|${cfg.show_bid_ask ?? true}|${cfg.len1}|${cfg.len2}|${cfg.len3}|${cfg.mult1}|${cfg.mult2}|${cfg.mult3}|${cfg.tf1_sec}|${cfg.tf2_sec}|${cfg.tf3_sec}|${cfg.show1}|${cfg.show2}|${cfg.show3}|${cfg.line1}|${cfg.line2}|${cfg.line3}|${cfg.show_main}|${cfg.show_mid}|${cfg.bb_t1}|${cfg.bb_t2}|${cfg.bb_t3}`;
 
     const bb = bbRefs.current;
-    bb.u1?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line1 });
-    bb.l1?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line1 });
-    bb.u2?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line2 });
-    bb.l2?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line2 });
-    bb.u3?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line3 });
-    bb.l3?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line3 });
-    bb.mid?.applyOptions({ visible: showSpreadOverlays && cfg.show_main && cfg.show_mid });
-
     const hb = htfBasisRefs.current;
-    hb.tf1?.applyOptions({ color: cfg.bcol1, visible: showSpreadOverlays && cfg.bb_t1 && cfg.show_mid });
-    hb.tf2?.applyOptions({ color: cfg.bcol2, visible: showSpreadOverlays && cfg.bb_t2 && cfg.show_mid });
-    hb.tf3?.applyOptions({ color: cfg.bcol3, visible: showSpreadOverlays && cfg.bb_t3 && cfg.show_mid });
 
     const candles = snapshot.candles;
     const prev = lastRenderedRef.current;
+    const firstCandle = candles.length > 0 ? candles[0] : null;
     const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
     const canIncremental =
       prev !== null &&
+      firstCandle !== null &&
       lastCandle !== null &&
       prev.sig === sig &&
+      firstCandle.time === prev.firstTime &&
       lastCandle.time >= prev.lastTime &&
       candles.length - prev.count >= 0 &&
       candles.length - prev.count <= 1;
 
-    if (canIncremental && lastCandle) {
+    if (canIncremental && lastCandle && firstCandle) {
       series.update(toMainCandleData(lastCandle));
 
       if (showSpreadOverlays) {
@@ -1663,8 +1738,21 @@ export const SpreadChartPane: React.FC<Props> = ({
         updateLastLine(hb.tf2, snapshot.htfBasis.tf2);
         updateLastLine(hb.tf3, snapshot.htfBasis.tf3);
       }
-      lastRenderedRef.current = { sig, count: candles.length, lastTime: lastCandle.time };
+      lastRenderedRef.current = {
+        sig,
+        count: candles.length,
+        firstTime: firstCandle.time,
+        lastTime: lastCandle.time,
+      };
     } else {
+      const isPrepend =
+        prev !== null &&
+        firstCandle !== null &&
+        prev.sig === sig &&
+        candles.length > prev.count &&
+        firstCandle.time < prev.firstTime;
+      const prevRange = isPrepend ? chart.timeScale().getVisibleLogicalRange() : null;
+
       const candleData: CandlestickData<Time>[] = candles.map(toMainCandleData);
       series.setData(candleData);
 
@@ -1683,10 +1771,21 @@ export const SpreadChartPane: React.FC<Props> = ({
       hb.tf2?.setData(showSpreadOverlays ? toLineData(snapshot.htfBasis.tf2) : []);
       hb.tf3?.setData(showSpreadOverlays ? toLineData(snapshot.htfBasis.tf3) : []);
 
-      if (lastCandle) {
-        lastRenderedRef.current = { sig, count: candles.length, lastTime: lastCandle.time };
+      if (lastCandle && firstCandle) {
+        lastRenderedRef.current = {
+          sig,
+          count: candles.length,
+          firstTime: firstCandle.time,
+          lastTime: lastCandle.time,
+        };
       }
-      if (!hasFittedRef.current && candleData.length > 0) {
+      if (isPrepend && prevRange && prev) {
+        const added = candles.length - prev.count;
+        chart.timeScale().setVisibleLogicalRange({
+          from: prevRange.from + added,
+          to: prevRange.to + added,
+        });
+      } else if (!hasFittedRef.current && candleData.length > 0) {
         const visibleCount = Math.min(140, candleData.length);
         chart.timeScale().setVisibleLogicalRange({
           from: candleData.length - visibleCount,
@@ -1699,12 +1798,15 @@ export const SpreadChartPane: React.FC<Props> = ({
     const exitCandles = showSpreadOverlays ? snapshot.exitCandles ?? [] : [];
     if (exitSeries) {
       if (exitCandles.length === 0) {
-        exitSeries.setData([]);
+        if (!lastExitWasEmptyRef.current) {
+          exitSeries.setData([]);
+          lastExitWasEmptyRef.current = true;
+        }
         lastExitTimeRef.current = null;
       } else {
         const lastExit = exitCandles[exitCandles.length - 1];
         const prevExitTime = lastExitTimeRef.current;
-        if (canIncremental && prevExitTime !== null && lastExit.time >= prevExitTime) {
+        if (canIncremental && !lastExitWasEmptyRef.current && prevExitTime !== null && lastExit.time >= prevExitTime) {
           exitSeries.update({
             time: lastExit.time as Time,
             open: lastExit.open,
@@ -1723,15 +1825,22 @@ export const SpreadChartPane: React.FC<Props> = ({
             })),
           );
         }
+        lastExitWasEmptyRef.current = false;
         lastExitTimeRef.current = lastExit.time;
       }
     }
 
     const ba = showSpreadOverlays ? snapshot.bidAsk ?? null : null;
     if (ba) {
-      series.applyOptions({ priceLineVisible: false, lastValueVisible: false });
+      if (lastBidAskVisibleRef.current !== true) {
+        series.applyOptions({ priceLineVisible: false, lastValueVisible: false });
+        lastBidAskVisibleRef.current = true;
+      }
+      const prevBa = lastBidAskPricesRef.current;
       if (entryPriceLineRef.current) {
-        entryPriceLineRef.current.applyOptions({ price: ba.entry });
+        if (!prevBa || prevBa.entry !== ba.entry) {
+          entryPriceLineRef.current.applyOptions({ price: ba.entry });
+        }
       } else {
         entryPriceLineRef.current = series.createPriceLine({
           price: ba.entry,
@@ -1739,11 +1848,13 @@ export const SpreadChartPane: React.FC<Props> = ({
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
-          title: 'Вход',
+          title: 'Купить',
         });
       }
       if (exitPriceLineRef.current) {
-        exitPriceLineRef.current.applyOptions({ price: ba.exit });
+        if (!prevBa || prevBa.exit !== ba.exit) {
+          exitPriceLineRef.current.applyOptions({ price: ba.exit });
+        }
       } else {
         exitPriceLineRef.current = series.createPriceLine({
           price: ba.exit,
@@ -1751,11 +1862,16 @@ export const SpreadChartPane: React.FC<Props> = ({
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
-          title: 'Выход',
+          title: 'Продать',
         });
       }
+      lastBidAskPricesRef.current = { entry: ba.entry, exit: ba.exit };
     } else {
-      series.applyOptions({ priceLineVisible: true, lastValueVisible: true });
+      if (lastBidAskVisibleRef.current !== false) {
+        series.applyOptions({ priceLineVisible: true, lastValueVisible: true });
+        lastBidAskVisibleRef.current = false;
+      }
+      lastBidAskPricesRef.current = null;
       if (entryPriceLineRef.current) {
         series.removePriceLine(entryPriceLineRef.current);
         entryPriceLineRef.current = null;
@@ -1768,7 +1884,12 @@ export const SpreadChartPane: React.FC<Props> = ({
 
     bgPrimitiveRef.current?.setData(showSpreadOverlays ? snapshot.bgSignals : [], cfg);
     htfPrimitiveRef.current?.setData(showSpreadOverlays ? snapshot.htfCandles : [], cfg);
-    drawingsPrimitiveRef.current?.setContext(candles, cfg.base_tf_sec);
+    const dCtx = lastDrawingsCtxRef.current;
+    const lastTs = lastCandle ? lastCandle.time : 0;
+    if (!dCtx || dCtx.count !== candles.length || dCtx.lastTime !== lastTs || dCtx.tf !== cfg.base_tf_sec) {
+      drawingsPrimitiveRef.current?.setContext(candles, cfg.base_tf_sec);
+      lastDrawingsCtxRef.current = { count: candles.length, lastTime: lastTs, tf: cfg.base_tf_sec };
+    }
   }, [snapshot, cfg]);
 
   // Sync persisted drawings
@@ -1793,9 +1914,9 @@ export const SpreadChartPane: React.FC<Props> = ({
       const existing = priceLinesRef.current.get(a.id);
       const srcTag =
         !isSingle && a.triggerSource === 'entry'
-          ? 'Вх '
+          ? 'Куп '
           : !isSingle && a.triggerSource === 'exit'
-          ? 'Вых '
+          ? 'Прод '
           : '';
       const title = `🔔 ${srcTag}${a.direction === 'above' ? '▲' : '▼'}`;
       const color = a.style?.color || (isLight ? '#ea580c' : '#f59e0b');
@@ -1936,11 +2057,11 @@ export const SpreadChartPane: React.FC<Props> = ({
           </span>
           {!isSingle && snapshot?.bidAsk ? (
             <span className="pane-ba-prices">
-              <span className="ba-entry" title="Спред входа (Ask1 / Bid2)">
-                Вх {snapshot.bidAsk.entry.toFixed(3)}
+              <span className="ba-entry" title="Купить спред (Ask1 / Bid2)">
+                Купить {snapshot.bidAsk.entry.toFixed(3)}
               </span>
-              <span className="ba-exit" title="Спред выхода (Bid1 / Ask2)">
-                Вых {snapshot.bidAsk.exit.toFixed(3)}
+              <span className="ba-exit" title="Продать спред (Bid1 / Ask2)">
+                Продать {snapshot.bidAsk.exit.toFixed(3)}
               </span>
             </span>
           ) : (
@@ -1964,6 +2085,21 @@ export const SpreadChartPane: React.FC<Props> = ({
               </button>
             ))}
           </div>
+
+          {!isSingle && (
+            <button
+              type="button"
+              className={`tf-btn ba-toggle-btn ${(cfg.show_bid_ask ?? true) ? 'active' : ''}`}
+              onClick={() => onToggleBidAsk(pane.id, !(cfg.show_bid_ask ?? true))}
+              title={
+                (cfg.show_bid_ask ?? true)
+                  ? 'Режим Bid/Ask (Купить/Продать) — нажмите для обычных свечей'
+                  : 'Обычные свечи — нажмите для Bid/Ask (Купить/Продать)'
+              }
+            >
+              B/A
+            </button>
+          )}
 
           {!isSingle && (
             <button
@@ -1994,8 +2130,8 @@ export const SpreadChartPane: React.FC<Props> = ({
                   <div key={a.id} className="alert-popover-row">
                     <span>
                       {a.direction === 'above' ? '▲' : '▼'} {a.price.toFixed(4)}
-                      {!isSingle && a.triggerSource === 'entry' && ' · Вход'}
-                      {!isSingle && a.triggerSource === 'exit' && ' · Выход'}
+                      {!isSingle && a.triggerSource === 'entry' && ' · Купить'}
+                      {!isSingle && a.triggerSource === 'exit' && ' · Продать'}
                     </span>
                     <button
                       type="button"
@@ -2372,8 +2508,8 @@ export const SpreadChartPane: React.FC<Props> = ({
                           {(
                             [
                               ['mid', 'Mid'],
-                              ['entry', 'Вход'],
-                              ['exit', 'Выход'],
+                              ['entry', 'Купить'],
+                              ['exit', 'Продать'],
                             ] as const
                           ).map(([src, label]) => {
                             const currentSrc = contextMenu.alert.triggerSource ?? 'mid';
@@ -2460,6 +2596,7 @@ export const SpreadChartPane: React.FC<Props> = ({
           )}
 
           {!snapshot && <div className="pane-loading">Загрузка данных...</div>}
+          {isLoadingHistory && <div className="pane-history-loading">Загрузка истории...</div>}
 
           {tbl && (
             <table className="mtf-info-table">
@@ -2521,4 +2658,4 @@ export const SpreadChartPane: React.FC<Props> = ({
       )}
     </div>
   );
-};
+});

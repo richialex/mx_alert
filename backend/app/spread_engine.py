@@ -71,6 +71,7 @@ class SpreadConfig:
     mtf_alert_lvl1: bool = True
     mtf_alert_lvl2: bool = True
     mtf_alert_lvl3: bool = True
+    show_bid_ask: bool = True
 
     def is_mtf_level_enabled(self, level: int) -> bool:
         if not self.mtf_alerts_enabled:
@@ -387,18 +388,20 @@ def compute_spread_snapshot(
     live_bid_ask: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Exact 1-to-1 Python port of spread_mtf.md."""
+    use_bid_ask = bool(cfg.show_bid_ask)
+    effective_live_ba = live_bid_ask if use_bid_ask else None
     aligned = align_pair_bars(bars1, bars2)
     if not aligned:
         return {
             "candles": [],
             "exitCandles": [],
-            "bidAsk": live_bid_ask,
+            "bidAsk": effective_live_ba,
             "bbMain": {"u1": [], "l1": [], "u2": [], "l2": [], "u3": [], "l3": [], "mid": []},
             "htfBasis": {"tf1": [], "tf2": [], "tf3": []},
             "htfCandles": [],
             "bgSignals": [],
             "table": None,
-            "lastPrice": live_bid_ask["mid"] if live_bid_ask else None,
+            "lastPrice": effective_live_ba["mid"] if effective_live_ba else None,
             "lastBarLow": None,
             "lastBarHigh": None,
             "transitions": [],
@@ -410,7 +413,7 @@ def compute_spread_snapshot(
         }
 
     qmap: dict[int, SpreadQuoteBar] = {}
-    if quote_bars:
+    if use_bid_ask and quote_bars:
         agg_q = aggregate_spread_quote_bars(quote_bars, cfg.base_tf_sec)
         qmap = {qb.time: qb for qb in agg_q}
         last_aligned_ts, last_b1, last_b2 = aligned[-1]
@@ -684,8 +687,8 @@ def compute_spread_snapshot(
 
     return {
         "candles": candles_out,
-        "exitCandles": exit_candles_out,
-        "bidAsk": live_bid_ask,
+        "exitCandles": exit_candles_out if use_bid_ask else [],
+        "bidAsk": effective_live_ba,
         "bbMain": {
             "u1": bb_u1,
             "l1": bb_l1,
@@ -703,7 +706,7 @@ def compute_spread_snapshot(
         "htfCandles": htf_list,
         "bgSignals": bg_signals,
         "table": last_table,
-        "lastPrice": live_bid_ask["mid"] if live_bid_ask else (last_candle["close"] if last_candle else None),
+        "lastPrice": effective_live_ba["mid"] if effective_live_ba else (last_candle["close"] if last_candle else None),
         "lastBarLow": last_candle["low"] if last_candle else None,
         "lastBarHigh": last_candle["high"] if last_candle else None,
         "transitions": last_transitions,

@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect, status
+from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -388,6 +388,21 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
         snapshot = await hub.ensure_pane_ready(pane)
         return {"pane": _serialize_pane(pane), "snapshot": snapshot}
+
+    @app.get("/api/panes/{pane_id}/history-more")
+    async def get_pane_history_more(
+        pane_id: str,
+        request: Request,
+        before: int = Query(..., gt=0),
+    ) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        hub: SpreadHub = request.app.state.hub
+        pane = db.get_pane(pane_id)
+        if not pane or pane.user_id != user_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
+        snapshot, has_more = await hub.load_more_history(pane, before)
+        return {"snapshot": snapshot, "hasMore": has_more}
 
     @app.post("/api/panes")
     async def create_pane(payload: CreatePaneRequest, request: Request) -> dict[str, Any]:

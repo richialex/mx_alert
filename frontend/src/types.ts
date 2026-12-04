@@ -99,6 +99,7 @@ export interface SpreadConfig {
   mtf_alert_lvl1?: boolean;
   mtf_alert_lvl2?: boolean;
   mtf_alert_lvl3?: boolean;
+  show_bid_ask?: boolean;
 }
 
 export interface PaneInfo {

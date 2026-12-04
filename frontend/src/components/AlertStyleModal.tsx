@@ -138,8 +138,8 @@ export const AlertStyleModal: React.FC<Props> = ({ alert, isLight, isSpread = fa
                 {(
                   [
                     ['mid', 'Mid (середина)'],
-                    ['entry', 'Вход (Ask)'],
-                    ['exit', 'Выход (Bid)'],
+                    ['entry', 'Купить (Ask)'],
+                    ['exit', 'Продать (Bid)'],
                   ] as const
                 ).map(([src, label]) => (
                   <button
