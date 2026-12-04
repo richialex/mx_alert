@@ -4,7 +4,9 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from fastapi import WebSocket
 from starlette.websockets import WebSocketState
@@ -25,6 +27,7 @@ from .lot_sizes import InstrumentRegistry
 from .telegram_bot import TelegramNotifier
 
 logger = logging.getLogger(__name__)
+MSK = ZoneInfo("Europe/Moscow")
 
 
 def format_mtf_signal_messages(pair: str, direction: str, level: int, last_px: float) -> tuple[str, str]:
@@ -75,6 +78,7 @@ class SpreadHub:
         self._snapshots: dict[str, dict[str, Any]] = {}
         self._pane_max_bars: dict[str, int] = {}
         self._last_mtf_closed_bar: dict[str, int] = {}
+        self._sent_funding_alerts: dict[tuple[str, str], str] = {}
         self._ws_clients: dict[str, set[WebSocket]] = defaultdict(set)
         self._dirty_panes: set[str] = set()
         self._latest_quotes: dict[str, Quote] = {}
@@ -110,9 +114,16 @@ class SpreadHub:
         if self._candle_cache is not None:
             self._cache_flush_task = asyncio.create_task(self._cache_flush_loop())
 
+    def _seed_funding_alerts_from_snapshot_locked(self, pane_id: str, snapshot: dict[str, Any]) -> None:
+        for f in snapshot.get("funding") or []:
+            if f.get("statusPhase") in ("settled_today", "settled_today_fri") and f.get("settledRubPerLot") is not None:
+                ev_date = str(f.get("settledDate") or datetime.now(MSK).strftime("%Y-%m-%d"))
+                self._sent_funding_alerts[(pane_id, str(f["symbol"]).upper())] = ev_date
+
     async def _funding_loop(self) -> None:
         while not self._closed:
-            await asyncio.sleep(60.0)
+            hhmm = datetime.now(MSK).strftime("%H:%M")
+            await asyncio.sleep(30.0 if "18:48" <= hhmm <= "19:15" else 60.0)
             if self._closed:
                 break
             try:
@@ -127,14 +138,72 @@ class SpreadHub:
                 if not perp_symbols:
                     continue
                 updated_secids = await self._funding_monitor.refresh_symbols(perp_symbols)
-                if updated_secids:
-                    async with self._lock:
-                        for p in panes:
-                            cfg = SpreadConfig.from_dict(p.config)
+                tg_messages: list[tuple[int | None, str]] = []
+                events_to_emit: list[tuple[str, dict[str, Any]]] = []
+                async with self._lock:
+                    for p in panes:
+                        cfg = SpreadConfig.from_dict(p.config)
+                        if updated_secids:
                             s1 = self._lot_registry.resolve(cfg.instrument1).secid.upper()
                             s2 = self._lot_registry.resolve(cfg.instrument2).secid.upper() if cfg.mode != "single" else ""
                             if s1 in updated_secids or s2 in updated_secids:
                                 self._dirty_panes.add(p.id)
+                        if not cfg.funding_alerts_enabled:
+                            continue
+                        b1 = self._bars.get((cfg.instrument1.strip().upper(), cfg.base_tf_sec), [])
+                        b2 = (
+                            self._bars.get((cfg.instrument2.strip().upper(), cfg.base_tf_sec), [])
+                            if cfg.mode != "single"
+                            else []
+                        )
+                        items = self._funding_monitor.build_pane_funding(
+                            cfg,
+                            b1[-1].close if b1 else None,
+                            b2[-1].close if b2 else None,
+                        )
+                        pair_label = cfg.instrument1 if cfg.mode == "single" else f"{cfg.instrument1}/{cfg.instrument2}"
+                        for f in items:
+                            if f.get("statusPhase") not in ("settled_today", "settled_today_fri"):
+                                continue
+                            if f.get("settledRubPerLot") is None:
+                                continue
+                            sym_up = str(f["symbol"]).upper()
+                            ev_date = str(f.get("settledDate") or datetime.now(MSK).strftime("%Y-%m-%d"))
+                            alert_key = (p.id, sym_up)
+                            if self._sent_funding_alerts.get(alert_key) == ev_date:
+                                continue
+                            self._sent_funding_alerts[alert_key] = ev_date
+                            rub = float(f["settledRubPerLot"])
+                            long_rub = -rub
+                            short_rub = rub
+                            pct = float(f.get("primaryPct") or 0.0)
+                            user = self._db.get_user(p.user_id)
+                            chat_id = user.telegram_id if user else None
+                            msg_text = (
+                                f"💰 <b>Фандинг {f['symbol']}</b> ({pair_label}, 18:50 мск)\n"
+                                f"Ставка: <b>{rub:+.2f} ₽/лот</b> ({pct:+.4f}%)\n"
+                                f"Лонг: <b>{long_rub:+.2f} ₽</b> / Шорт: <b>{short_rub:+.2f} ₽</b>"
+                            )
+                            toast_text = (
+                                f"Фандинг {f['symbol']}: {rub:+.2f} ₽/лот "
+                                f"(Лонг {long_rub:+.2f} / Шорт {short_rub:+.2f})"
+                            )
+                            tg_messages.append((chat_id, msg_text))
+                            events_to_emit.append(
+                                (
+                                    p.user_id,
+                                    {
+                                        "type": "funding_alert",
+                                        "paneId": p.id,
+                                        "symbol": f["symbol"],
+                                        "message": toast_text,
+                                    },
+                                )
+                            )
+                for chat_id, text in tg_messages:
+                    await self._notifier.send_message(chat_id, text)
+                for user_id, payload in events_to_emit:
+                    await self.broadcast_user(user_id, payload)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
@@ -399,6 +468,7 @@ class SpreadHub:
                     self._pair_quote_bars[new_pair_key] = loaded_q_bars if loaded_q_bars is not None else []
                 snapshot = self._recompute_pane_locked(pane)
                 self._seed_mtf_sigs_from_snapshot_locked(pane.id, snapshot)
+                self._seed_funding_alerts_from_snapshot_locked(pane.id, snapshot)
 
             for key, _, is_new in fetched:
                 if is_new and key in self._stream_panes and self._stream_panes[key]:
@@ -440,6 +510,8 @@ class SpreadHub:
                 self._snapshots.pop(pane_id, None)
                 self._pane_max_bars.pop(pane_id, None)
                 self._last_mtf_closed_bar.pop(pane_id, None)
+                for ak in [k for k in self._sent_funding_alerts if k[0] == pane_id]:
+                    self._sent_funding_alerts.pop(ak, None)
             for sym, tf in to_unsubscribe:
                 await self._provider.unsubscribe(sym, tf)
             for qsym in quotes_to_unsub:

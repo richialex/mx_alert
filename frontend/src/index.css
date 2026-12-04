@@ -846,6 +846,39 @@ body,
   max-width: 100%;
 }
 
+.funding-pill-row {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.funding-bell-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--table-border);
+  background: var(--table-bg);
+  color: var(--text-muted);
+  backdrop-filter: blur(5px);
+  border-radius: 6px;
+  padding: 0 7px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.funding-bell-btn:hover {
+  border-color: var(--accent);
+  color: var(--text-main);
+}
+
+.funding-bell-btn.active {
+  border-color: var(--amber);
+  color: var(--amber);
+  background: rgba(245, 158, 11, 0.14);
+}
+
 .funding-pill {
   border: 1px solid var(--table-border);
   background: var(--table-bg);

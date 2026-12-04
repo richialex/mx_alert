@@ -36,6 +36,7 @@ import {
 } from '../types';
 import { DrawingsPrimitive } from '../primitives/DrawingsPrimitive';
 import { HtfCandlesPrimitive } from '../primitives/HtfCandlesPrimitive';
+import { SessionBreaksPrimitive } from '../primitives/SessionBreaksPrimitive';
 import { SignalBgPrimitive } from '../primitives/SignalBgPrimitive';
 import { AlertStyleModal } from './AlertStyleModal';
 import { DrawingStyleModal } from './DrawingStyleModal';
@@ -73,6 +74,7 @@ interface Props {
   onDeletePane: (paneId: string) => void;
   onChangeTf: (paneId: string, baseTfSec: number) => void;
   onToggleBidAsk: (paneId: string, showBidAsk: boolean) => void;
+  onToggleFundingAlert: (paneId: string, enabled: boolean) => void;
   onLoadMoreHistory: (paneId: string, beforeTs: number) => Promise<boolean>;
   onCreateAlert: (paneId: string, price: number, style?: AlertStyle, triggerSource?: AlertTriggerSource) => void;
   onUpdateAlert: (
@@ -241,6 +243,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   onDeletePane,
   onChangeTf,
   onToggleBidAsk,
+  onToggleFundingAlert,
   onLoadMoreHistory,
   onCreateAlert,
   onUpdateAlert,
@@ -263,6 +266,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   const bbRefs = useRef<Record<string, ISeriesApi<'Line'>>>({});
   const htfBasisRefs = useRef<Record<string, ISeriesApi<'Line'>>>({});
   const htfPrimitiveRef = useRef<HtfCandlesPrimitive | null>(null);
+  const sessionPrimitiveRef = useRef<SessionBreaksPrimitive | null>(null);
   const bgPrimitiveRef = useRef<SignalBgPrimitive | null>(null);
   const drawingsPrimitiveRef = useRef<DrawingsPrimitive | null>(null);
   const priceLinesRef = useRef<Map<string, IPriceLine>>(new Map());
@@ -467,9 +471,11 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     });
 
     const bgPrimitive = new SignalBgPrimitive();
+    const sessionPrimitive = new SessionBreaksPrimitive();
     const htfPrimitive = new HtfCandlesPrimitive();
     const drawingsPrimitive = new DrawingsPrimitive();
     candleSeries.attachPrimitive(bgPrimitive);
+    candleSeries.attachPrimitive(sessionPrimitive);
     candleSeries.attachPrimitive(htfPrimitive);
     candleSeries.attachPrimitive(drawingsPrimitive);
 
@@ -503,6 +509,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     candleSeriesRef.current = candleSeries;
     exitSeriesRef.current = exitSeries;
     bgPrimitiveRef.current = bgPrimitive;
+    sessionPrimitiveRef.current = sessionPrimitive;
     htfPrimitiveRef.current = htfPrimitive;
     drawingsPrimitiveRef.current = drawingsPrimitive;
 
@@ -1622,6 +1629,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
       });
     }
     drawingsPrimitiveRef.current?.setTheme(theme);
+    sessionPrimitiveRef.current?.setTheme(theme);
   }, [theme, isLight]);
 
   // Reset initial viewport fit when pair or base TF changes
@@ -1883,6 +1891,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     }
 
     bgPrimitiveRef.current?.setData(showSpreadOverlays ? snapshot.bgSignals : [], cfg);
+    sessionPrimitiveRef.current?.setContext(candles, cfg.base_tf_sec, snapshot.funding ?? []);
     htfPrimitiveRef.current?.setData(showSpreadOverlays ? snapshot.htfCandles : [], cfg);
     const dCtx = lastDrawingsCtxRef.current;
     const lastTs = lastCandle ? lastCandle.time : 0;
@@ -2295,10 +2304,22 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
                 let phaseSub = '';
                 switch (f.statusPhase) {
                   case 'intraday_forecast':
-                    phaseTag = 'Прогноз 18:50';
-                    phaseSub = `(${f.forecastMinutes}/520м)${
-                      f.settledRubPerLot !== null ? ` · Вчера: ${formatSignedRubExact(f.settledRubPerLot)}` : ''
-                    }`;
+                    if (f.forecastSource === 'cbrf_exact') {
+                      phaseTag = 'Прогноз ЦБ 18:50';
+                      phaseSub = `(курс ЦБ зафиксирован)${
+                        f.settledRubPerLot !== null ? ` · Вчера: ${formatSignedRubExact(f.settledRubPerLot)}` : ''
+                      }`;
+                    } else if (f.forecastSource === 'otc_est') {
+                      phaseTag = 'Оценка 18:50';
+                      phaseSub = `(внебирж. ${f.forecastMinutes}/330м)${
+                        f.settledRubPerLot !== null ? ` · Вчера: ${formatSignedRubExact(f.settledRubPerLot)}` : ''
+                      }`;
+                    } else {
+                      phaseTag = 'Прогноз 18:50';
+                      phaseSub = `(${f.forecastMinutes}/520м)${
+                        f.settledRubPerLot !== null ? ` · Вчера: ${formatSignedRubExact(f.settledRubPerLot)}` : ''
+                      }`;
+                    }
                     break;
                   case 'intraday_waiting':
                     phaseTag = f.hasSpotForecast ? 'Вчера 18:50' : 'Факт 18:50';
@@ -2331,7 +2352,13 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
 
                 let cardForecastText = 'сбор минутных данных (от 3 мин)';
                 if (f.statusPhase === 'intraday_forecast' && f.forecastRubPerLot !== null) {
-                  cardForecastText = `${formatSignedRubExact(f.forecastRubPerLot)}/лот (${f.forecastMinutes} из 520 мин)`;
+                  if (f.forecastSource === 'cbrf_exact') {
+                    cardForecastText = `${formatSignedRubExact(f.forecastRubPerLot)}/лот (по курсу ЦБ ${f.forecastRefRate ?? '—'}, VWAP ${f.forecastVwap ?? '—'})`;
+                  } else if (f.forecastSource === 'otc_est') {
+                    cardForecastText = `${formatSignedRubExact(f.forecastRubPerLot)}/лот (ориентир внебирж. ${f.forecastRefRate ?? '—'}, VWAP ${f.forecastVwap ?? '—'}, ${f.forecastMinutes} из 330 мин)`;
+                  } else {
+                    cardForecastText = `${formatSignedRubExact(f.forecastRubPerLot)}/лот (${f.forecastMinutes} из 520 мин)`;
+                  }
                 } else if (f.statusPhase === 'settled_today') {
                   cardForecastText = 'клиринг завершён, новый с 10:00 завтра';
                 } else if (f.statusPhase === 'settled_today_fri' || f.statusPhase === 'weekend') {
@@ -2349,31 +2376,48 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
                     onMouseEnter={() => setHoveredFundingSym(f.symbol)}
                     onMouseLeave={() => setHoveredFundingSym((prev) => (prev === f.symbol ? null : prev))}
                   >
-                    <button
-                      type="button"
-                      className={`funding-pill ${isCardOpen ? 'open' : ''}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setPinnedFundingSym((prev) => (prev === f.symbol ? null : f.symbol));
-                      }}
-                    >
-                      <span className="funding-pill-label">
-                        Фандинг <strong>{f.symbol}</strong> ·{' '}
-                        <span className={f.isForecastActive ? 'funding-phase-live' : ''}>{phaseTag}</span>:
-                      </span>{' '}
-                      <span className="funding-pill-val">
-                        {formatSignedRubExact(primaryClean)}/лот ({formatSignedPct(f.primaryPct)})
-                      </span>{' '}
-                      ·{' '}
-                      <span className={longRub > 0 ? 'fund-pos' : longRub < 0 ? 'fund-neg' : ''}>
-                        Лонг {formatSignedRubExact(longRub)}
-                      </span>{' '}
-                      /{' '}
-                      <span className={shortRub > 0 ? 'fund-pos' : shortRub < 0 ? 'fund-neg' : ''}>
-                        Шорт {formatSignedRubExact(shortRub)}
-                      </span>
-                      {phaseSub && <span className="funding-pill-sub"> {phaseSub}</span>}
-                    </button>
+                    <div className="funding-pill-row">
+                      <button
+                        type="button"
+                        className={`funding-pill ${isCardOpen ? 'open' : ''}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPinnedFundingSym((prev) => (prev === f.symbol ? null : f.symbol));
+                        }}
+                      >
+                        <span className="funding-pill-label">
+                          Фандинг <strong>{f.symbol}</strong> ·{' '}
+                          <span className={f.isForecastActive ? 'funding-phase-live' : ''}>{phaseTag}</span>:
+                        </span>{' '}
+                        <span className="funding-pill-val">
+                          {formatSignedRubExact(primaryClean)}/лот ({formatSignedPct(f.primaryPct)})
+                        </span>{' '}
+                        ·{' '}
+                        <span className={longRub > 0 ? 'fund-pos' : longRub < 0 ? 'fund-neg' : ''}>
+                          Лонг {formatSignedRubExact(longRub)}
+                        </span>{' '}
+                        /{' '}
+                        <span className={shortRub > 0 ? 'fund-pos' : shortRub < 0 ? 'fund-neg' : ''}>
+                          Шорт {formatSignedRubExact(shortRub)}
+                        </span>
+                        {phaseSub && <span className="funding-pill-sub"> {phaseSub}</span>}
+                      </button>
+                      <button
+                        type="button"
+                        className={`funding-bell-btn ${cfg.funding_alerts_enabled ? 'active' : ''}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleFundingAlert(pane.id, !cfg.funding_alerts_enabled);
+                        }}
+                        title={
+                          cfg.funding_alerts_enabled
+                            ? 'Алерт фандинга ВКЛ — пришлёт в Telegram при объявлении (18:50 мск)'
+                            : 'Включить алерт в Telegram при объявлении фандинга'
+                        }
+                      >
+                        <Bell size={12} />
+                      </button>
+                    </div>
 
                     {isCardOpen && (
                       <div className="funding-card" onClick={(e) => e.stopPropagation()}>
@@ -2396,12 +2440,12 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
                         <div className="funding-card-row">
                           <span>{isSettledToday ? 'Факт сегодня (18:50):' : 'Прошлый клиринг (18:50):'}</span>
                           <span>
-                            {f.settledRubPerLot !== null
-                              ? `${formatSignedRubExact(f.settledRubPerLot)}/лот${f.settledDate ? ` (${f.settledDate})` : ''}`
+                            {(f.settledRubPerLot ?? f.prevSettledRubPerLot) !== null
+                              ? `${formatSignedRubExact((f.settledRubPerLot ?? f.prevSettledRubPerLot)!)}/лот${f.settledDate ? ` (${f.settledDate})` : ''}`
                               : 'н/д'}
                           </span>
                         </div>
-                        {isSettledToday && f.prevSettledRubPerLot !== null && (
+                        {f.prevSettledRubPerLot !== null && (isSettledToday || f.settledRubPerLot !== null) && (
                           <div className="funding-card-row">
                             <span>Предыдущий клиринг:</span>
                             <span>{formatSignedRubExact(f.prevSettledRubPerLot)}/лот</span>

@@ -376,6 +376,8 @@ export function App() {
             pushToast(`Алерт ${msg.pair}`, msg.message, 'alert');
           } else if (msg.type === 'mtf_signal') {
             pushToast(`Сигнал ${msg.pair}`, msg.message, 'signal');
+          } else if (msg.type === 'funding_alert') {
+            pushToast(`Фандинг ${msg.symbol}`, msg.message, 'signal');
           }
         } catch {
           // ignore malformed messages
@@ -491,6 +493,19 @@ export function App() {
     setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
     setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
   }, []);
+
+  const handleToggleFundingAlert = useCallback(async (paneId: string, enabled: boolean) => {
+    const res = await api.updatePaneConfig(paneId, { funding_alerts_enabled: enabled });
+    setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
+    setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
+    pushToast(
+      'Алерт фандинга',
+      enabled
+        ? 'Уведомление в Telegram придёт сразу после объявления фандинга (18:50 мск)'
+        : 'Уведомления о фандинге для этого графика выключены',
+      'info',
+    );
+  }, [pushToast]);
 
   const handleLoadMoreHistory = useCallback(async (paneId: string, beforeTs: number): Promise<boolean> => {
     const res = await api.loadMoreHistory(paneId, beforeTs);
@@ -750,6 +765,7 @@ export function App() {
                 onDeletePane={handleRequestDeletePane}
                 onChangeTf={handleChangeTf}
                 onToggleBidAsk={handleToggleBidAsk}
+                onToggleFundingAlert={handleToggleFundingAlert}
                 onLoadMoreHistory={handleLoadMoreHistory}
                 onCreateAlert={handleCreateAlert}
                 onUpdateAlert={handleUpdateAlert}

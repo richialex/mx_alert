@@ -49,6 +49,12 @@ _FORECAST_SPECS: dict[str, tuple[str, float, float]] = {
     ),
 }
 
+# Currency perpetuals priced against CBRF fixing + live MOEX OTC wap_rates: (currency_code, K1, K2)
+_CBRF_FORECAST_SPECS: dict[str, tuple[str, float, float]] = {
+    "USDRUBF": ("USD", 0.001, 0.0015),
+    "EURRUBF": ("EUR", 0.001, 0.0015),
+}
+
 _OFFLINE_SEED_FUNDING: dict[str, dict[str, Any]] = {
     "CNYRUBF": {
         "settled": 0.00469,
@@ -59,10 +65,19 @@ _OFFLINE_SEED_FUNDING: dict[str, dict[str, Any]] = {
     },
     "USDRUBF": {
         "settled": 0.00723,
-        "forecast": None,
-        "minutes": 0,
-        "last_price": 82.44,
+        "forecast": -0.055,
+        "minutes": 280,
+        "forecast_source": "otc_est",
+        "last_price": 83.05,
         "hist": [0.0068, 0.0071, 0.0075, 0.0069, 0.0072, 0.0074, 0.0070, 0.0073, 0.0071, 0.00723],
+    },
+    "EURRUBF": {
+        "settled": -0.1349,
+        "forecast": -0.112,
+        "minutes": 280,
+        "forecast_source": "otc_est",
+        "last_price": 90.07,
+        "hist": [-0.08, -0.09, -0.05, -0.04, -0.07, -0.10, -0.11, -0.09, -0.12, -0.1349],
     },
     "IMOEXF": {
         "settled": 0.8082,
@@ -112,14 +127,19 @@ class _SymbolFundingState:
     md_backoff_until: float = 0.0
 
     hist_rates: list[float] = field(default_factory=list)
+    hist_entries: list[tuple[str, float]] = field(default_factory=list)
     hist_fetched_at: float = 0.0
     hist_backoff_until: float = 0.0
 
     intraday_day: str = ""
     fut_1m: dict[str, float] = field(default_factory=dict)
+    fut_1m_vol: dict[str, float] = field(default_factory=dict)
     spot_1m: dict[str, float] = field(default_factory=dict)
     forecast_swaprate: float | None = None
     forecast_minutes: int = 0
+    forecast_source: str = ""
+    forecast_ref_rate: float | None = None
+    forecast_vwap: float | None = None
     intraday_fetched_at: float = 0.0
     intraday_backoff_until: float = 0.0
 
@@ -128,7 +148,7 @@ class FundingMonitor:
     """Rate-limit-safe perpetual futures funding cache (official SWAPRATE + 10d history + intraday forecast)."""
 
     MD_TTL_NORMAL = 600.0
-    MD_TTL_CLEARING = 180.0
+    MD_TTL_CLEARING = 30.0
     HIST_TTL = 14400.0
     INTRADAY_TTL = 300.0
     ERROR_BACKOFF = 600.0
@@ -142,6 +162,9 @@ class FundingMonitor:
         self._rate_lock = asyncio.Lock()
         self._last_http_at = 0.0
         self._http: httpx.AsyncClient | None = None
+        self._rates_cache: dict[str, Any] = {}
+        self._rates_fetched_at: float = 0.0
+        self._rates_backoff_until: float = 0.0
 
     async def close(self) -> None:
         if self._http is not None:
@@ -165,18 +188,30 @@ class FundingMonitor:
             return resp.json()
 
     def _seed_offline_state(self, secid_up: str) -> _SymbolFundingState:
-        today_msk = datetime.now(MSK).strftime("%Y-%m-%d")
+        now_msk = datetime.now(MSK)
+        today_msk = now_msk.strftime("%Y-%m-%d")
         seed = _OFFLINE_SEED_FUNDING.get(secid_up)
         if seed:
+            hist_vals = [float(x) for x in seed["hist"]]
+            hist_entries: list[tuple[str, float]] = []
+            d_cursor = now_msk.date()
+            for val in reversed(hist_vals):
+                while d_cursor.weekday() >= 5:
+                    d_cursor -= timedelta(days=1)
+                hist_entries.append((d_cursor.strftime("%Y-%m-%d"), val))
+                d_cursor -= timedelta(days=1)
+            hist_entries.reverse()
             return _SymbolFundingState(
                 settled_swaprate=float(seed["settled"]),
                 settled_date=today_msk,
                 last_price=float(seed["last_price"]),
                 prev_settle=float(seed["last_price"]),
-                hist_rates=list(seed["hist"]),
+                hist_rates=hist_vals,
+                hist_entries=hist_entries,
                 intraday_day=today_msk,
                 forecast_swaprate=float(seed["forecast"]) if seed["forecast"] is not None else None,
                 forecast_minutes=int(seed["minutes"]),
+                forecast_source=str(seed.get("forecast_source") or ("spot" if seed["forecast"] is not None else "")),
                 md_fetched_at=time.monotonic(),
                 hist_fetched_at=time.monotonic(),
                 intraday_fetched_at=time.monotonic(),
@@ -185,10 +220,52 @@ class FundingMonitor:
             settled_swaprate=0.0,
             settled_date=today_msk,
             hist_rates=[],
+            hist_entries=[],
             md_fetched_at=time.monotonic(),
             hist_fetched_at=time.monotonic(),
             intraday_fetched_at=time.monotonic(),
         )
+
+    async def _fetch_cbrf_and_otc_rates(self) -> dict[str, Any]:
+        now_mono = time.monotonic()
+        if (
+            self._rates_cache
+            and now_mono - self._rates_fetched_at < self.INTRADAY_TTL
+        ) or now_mono < self._rates_backoff_until:
+            return self._rates_cache
+        try:
+            payload = await self._throttled_get_json(
+                "http://iss.moex.com/iss/statistics/engines/currency/markets/selt/rates.json",
+                {"iss.meta": "off"},
+            )
+            parsed: dict[str, Any] = {}
+            cbrf_blk = payload.get("cbrf", {})
+            c_cols: list[str] = cbrf_blk.get("columns", [])
+            c_rows: list[list[Any]] = cbrf_blk.get("data", [])
+            if c_rows:
+                row = c_rows[0]
+                for key in ("CBRF_USD_LAST", "CBRF_USD_TRADEDATE", "CBRF_EUR_LAST", "CBRF_EUR_TRADEDATE"):
+                    if key in c_cols:
+                        parsed[key] = row[c_cols.index(key)]
+
+            wap_blk = payload.get("wap_rates", {})
+            w_cols: list[str] = wap_blk.get("columns", [])
+            w_rows: list[list[Any]] = wap_blk.get("data", [])
+            if w_rows and "secid" in w_cols and "price" in w_cols:
+                i_sec = w_cols.index("secid")
+                i_px = w_cols.index("price")
+                i_dt = w_cols.index("tradedate") if "tradedate" in w_cols else -1
+                for wr in w_rows:
+                    if str(wr[i_sec]) == "USD000UTSTOM" and wr[i_px] is not None:
+                        parsed["WAP_USD_PRICE"] = float(wr[i_px])
+                        parsed["WAP_USD_DATE"] = str(wr[i_dt]) if (i_dt >= 0 and wr[i_dt]) else ""
+                        break
+            self._rates_cache = parsed
+            self._rates_fetched_at = time.monotonic()
+        except Exception as exc:
+            self._rates_backoff_until = time.monotonic() + self.ERROR_BACKOFF
+            logger.debug("MOEX selt rates fetch failed: %s", exc)
+        return self._rates_cache
 
     async def ensure_initial(self, symbols: list[str] | set[str]) -> None:
         if not symbols:
@@ -267,10 +344,10 @@ class FundingMonitor:
                 state.md_backoff_until = time.monotonic() + self.ERROR_BACKOFF
                 logger.debug("Funding marketdata fetch failed for %s: %s", secid_exact, exc)
 
-        # 2. 10-day historical SWAPRATE (TTL 4h)
+        # 2. Historical SWAPRATE (90d for chart bars + last 10d for stats, TTL 4h)
         if now_mono >= state.hist_backoff_until and (now_mono - state.hist_fetched_at >= self.HIST_TTL):
             try:
-                from_date = (now_msk - timedelta(days=25)).strftime("%Y-%m-%d")
+                from_date = (now_msk - timedelta(days=90)).strftime("%Y-%m-%d")
                 payload = await self._throttled_get_json(
                     f"http://iss.moex.com/iss/history/engines/futures/markets/forts/boards/RFUD/securities/{secid_exact}.json",
                     {"from": from_date, "iss.meta": "off"},
@@ -280,9 +357,16 @@ class FundingMonitor:
                 h_rows: list[list[Any]] = h_blk.get("data", [])
                 if "SWAPRATE" in h_cols:
                     i_sr = h_cols.index("SWAPRATE")
-                    rates = [float(r[i_sr]) for r in h_rows if r[i_sr] is not None]
-                    last10 = rates[-10:]
-                    if last10 != state.hist_rates:
+                    i_dt = h_cols.index("TRADEDATE") if "TRADEDATE" in h_cols else -1
+                    entries: list[tuple[str, float]] = []
+                    for r in h_rows:
+                        if r[i_sr] is None:
+                            continue
+                        d_str = str(r[i_dt]) if (i_dt >= 0 and r[i_dt]) else ""
+                        entries.append((d_str, float(r[i_sr])))
+                    last10 = [rate for _, rate in entries[-10:]]
+                    if entries != state.hist_entries or last10 != state.hist_rates:
+                        state.hist_entries = entries
                         state.hist_rates = last10
                         changed = True
                 state.hist_fetched_at = time.monotonic()
@@ -303,9 +387,13 @@ class FundingMonitor:
             if state.intraday_day != today_msk:
                 state.intraday_day = today_msk
                 state.fut_1m.clear()
+                state.fut_1m_vol.clear()
                 state.spot_1m.clear()
                 state.forecast_swaprate = None
                 state.forecast_minutes = 0
+                state.forecast_source = ""
+                state.forecast_ref_rate = None
+                state.forecast_vwap = None
             try:
                 fut_url = f"http://iss.moex.com/iss/engines/futures/markets/forts/boards/RFUD/securities/{secid_exact}/candles.json"
                 await self._fetch_1m_incremental(fut_url, state.fut_1m, today_msk)
@@ -323,14 +411,116 @@ class FundingMonitor:
                     avg_d = sum(diffs) / len(diffs)
                     ref_px = state.prev_settle or state.last_price or 0.0
                     new_fc = apply_moex_swap_caps(avg_d, ref_px, k1, k2)
-                    if state.forecast_swaprate != new_fc or state.forecast_minutes != len(diffs):
+                    if (
+                        state.forecast_swaprate != new_fc
+                        or state.forecast_minutes != len(diffs)
+                        or state.forecast_source != "spot"
+                    ):
                         state.forecast_swaprate = new_fc
                         state.forecast_minutes = len(diffs)
+                        state.forecast_source = "spot"
                         changed = True
                 state.intraday_fetched_at = time.monotonic()
             except Exception as exc:
                 state.intraday_backoff_until = time.monotonic() + self.ERROR_BACKOFF
                 logger.debug("Funding intraday forecast fetch failed for %s: %s", secid_exact, exc)
+        elif (
+            secid_up in _CBRF_FORECAST_SPECS
+            and now_msk.weekday() < 5
+            and "10:00" <= hhmm <= "18:52"
+            and now_mono >= state.intraday_backoff_until
+            and (now_mono - state.intraday_fetched_at >= self.INTRADAY_TTL)
+        ):
+            ccy_code, k1, k2 = _CBRF_FORECAST_SPECS[secid_up]
+            if state.intraday_day != today_msk:
+                state.intraday_day = today_msk
+                state.fut_1m.clear()
+                state.fut_1m_vol.clear()
+                state.spot_1m.clear()
+                state.forecast_swaprate = None
+                state.forecast_minutes = 0
+                state.forecast_source = ""
+                state.forecast_ref_rate = None
+                state.forecast_vwap = None
+            try:
+                if hhmm <= "15:35" or not state.fut_1m:
+                    fut_url = f"http://iss.moex.com/iss/engines/futures/markets/forts/boards/RFUD/securities/{secid_exact}/candles.json"
+                    await self._fetch_1m_incremental(fut_url, state.fut_1m, today_msk, vol_target=state.fut_1m_vol)
+
+                window_ts = [
+                    ts
+                    for ts in state.fut_1m
+                    if ts[:10] == today_msk and "10:00" <= ts[11:16] < "15:30"
+                ]
+                if window_ts:
+                    tot_vol = sum(state.fut_1m_vol.get(ts, 0.0) for ts in window_ts)
+                    if tot_vol > 0:
+                        vwap = sum(state.fut_1m[ts] * state.fut_1m_vol.get(ts, 0.0) for ts in window_ts) / tot_vol
+                    else:
+                        vwap = sum(state.fut_1m[ts] for ts in window_ts) / len(window_ts)
+
+                    rates = await self._fetch_cbrf_and_otc_rates()
+                    p_ref: float | None = None
+                    src = ""
+                    if ccy_code == "USD":
+                        cbrf_px = rates.get("CBRF_USD_LAST")
+                        cbrf_dt = str(rates.get("CBRF_USD_TRADEDATE") or "")
+                        wap_px = rates.get("WAP_USD_PRICE")
+                        wap_dt = str(rates.get("WAP_USD_DATE") or "")
+                        if cbrf_px is not None and cbrf_dt > today_msk:
+                            p_ref = float(cbrf_px)
+                            src = "cbrf_exact"
+                        elif wap_px is not None and wap_dt == today_msk:
+                            p_ref = float(wap_px)
+                            src = "otc_est"
+                        elif cbrf_px is not None:
+                            p_ref = float(cbrf_px)
+                            src = "otc_est"
+                    else:
+                        cbrf_eur = rates.get("CBRF_EUR_LAST")
+                        cbrf_eur_dt = str(rates.get("CBRF_EUR_TRADEDATE") or "")
+                        cbrf_usd = rates.get("CBRF_USD_LAST")
+                        wap_usd = rates.get("WAP_USD_PRICE")
+                        wap_dt = str(rates.get("WAP_USD_DATE") or "")
+                        if cbrf_eur is not None and cbrf_eur_dt > today_msk:
+                            p_ref = float(cbrf_eur)
+                            src = "cbrf_exact"
+                        elif (
+                            wap_usd is not None
+                            and wap_dt == today_msk
+                            and cbrf_eur is not None
+                            and cbrf_usd is not None
+                            and float(cbrf_usd) > 0
+                        ):
+                            p_ref = float(wap_usd) * (float(cbrf_eur) / float(cbrf_usd))
+                            src = "otc_est"
+                        elif cbrf_eur is not None:
+                            p_ref = float(cbrf_eur)
+                            src = "otc_est"
+
+                    if p_ref is not None and p_ref > 0:
+                        d = vwap - p_ref
+                        cap_ref = state.prev_settle or p_ref
+                        new_fc = apply_moex_swap_caps(d, cap_ref, k1, k2)
+                        mins = len(window_ts)
+                        ref_round = round(p_ref, 4)
+                        vwap_round = round(vwap, 4)
+                        if (
+                            state.forecast_swaprate != new_fc
+                            or state.forecast_minutes != mins
+                            or state.forecast_source != src
+                            or state.forecast_ref_rate != ref_round
+                        ):
+                            state.forecast_swaprate = new_fc
+                            state.forecast_minutes = mins
+                            state.forecast_source = src
+                            state.forecast_ref_rate = ref_round
+                            state.forecast_vwap = vwap_round
+                            changed = True
+                state.intraday_fetched_at = time.monotonic()
+            except Exception as exc:
+                state.intraday_backoff_until = time.monotonic() + self.ERROR_BACKOFF
+                logger.debug("CBRF/OTC funding forecast failed for %s: %s", secid_exact, exc)
 
         return changed
 
@@ -339,6 +529,7 @@ class FundingMonitor:
         url: str,
         target: dict[str, float],
         today_msk: str,
+        vol_target: dict[str, float] | None = None,
     ) -> None:
         if target:
             last_ts = max(target.keys())
@@ -364,11 +555,14 @@ class FundingMonitor:
                 break
             ib = cols.index("begin")
             ic = cols.index("close")
+            iv = cols.index("volume") if "volume" in cols else -1
             for r in rows:
                 ts_str = str(r[ib] or "")
                 cl = r[ic]
                 if ts_str.startswith(today_msk) and cl is not None:
                     target[ts_str] = float(cl)
+                    if vol_target is not None and iv >= 0 and r[iv] is not None:
+                        vol_target[ts_str] = float(r[iv])
             if len(rows) < 500:
                 break
             start += len(rows)
@@ -397,12 +591,16 @@ class FundingMonitor:
             state = self._states.get(meta.secid.upper())
             if state is None:
                 continue
-            if state.settled_swaprate is None and state.forecast_swaprate is None:
+            if state.settled_swaprate is None and state.forecast_swaprate is None and not state.hist_entries:
                 continue
 
             lot_sz = max(1, meta.lot_size)
-            has_spot_forecast = meta.secid.upper() in _FORECAST_SPECS
-            settled_rub = round(state.settled_swaprate * lot_sz, 2) if state.settled_swaprate is not None else None
+            has_spot_forecast = (meta.secid.upper() in _FORECAST_SPECS) or (meta.secid.upper() in _CBRF_FORECAST_SPECS)
+            eff_settled_rate = state.settled_swaprate
+            eff_settled_date = state.settled_date
+            if eff_settled_rate is None and state.hist_entries:
+                eff_settled_date, eff_settled_rate = state.hist_entries[-1]
+            settled_rub = round(eff_settled_rate * lot_sz, 2) if eff_settled_rate is not None else None
             forecast_rub = round(state.forecast_swaprate * lot_sz, 2) if state.forecast_swaprate is not None else None
 
             if not self._enable_network:
@@ -443,6 +641,37 @@ class FundingMonitor:
             pos_days = sum(1 for r in hist_rub if r > 0)
             neg_days = sum(1 for r in hist_rub if r < 0)
 
+            events: list[dict[str, Any]] = []
+            for d_str, rate in state.hist_entries:
+                if not d_str:
+                    continue
+                try:
+                    dt_ev = datetime.strptime(f"{d_str} 18:50:00", "%Y-%m-%d %H:%M:%S").replace(tzinfo=MSK)
+                    events.append(
+                        {
+                            "time": int(dt_ev.timestamp()),
+                            "date": d_str,
+                            "rubPerLot": round(rate * lot_sz, 2),
+                        }
+                    )
+                except ValueError:
+                    continue
+            if settled_rub is not None and eff_settled_date:
+                if not events or events[-1]["date"] != eff_settled_date:
+                    try:
+                        dt_ev = datetime.strptime(f"{eff_settled_date} 18:50:00", "%Y-%m-%d %H:%M:%S").replace(
+                            tzinfo=MSK
+                        )
+                        events.append(
+                            {
+                                "time": int(dt_ev.timestamp()),
+                                "date": eff_settled_date,
+                                "rubPerLot": settled_rub,
+                            }
+                        )
+                    except ValueError:
+                        pass
+
             items.append(
                 {
                     "symbol": meta.symbol,
@@ -455,13 +684,17 @@ class FundingMonitor:
                     "primaryPct": primary_pct,
                     "forecastRubPerLot": forecast_rub,
                     "forecastMinutes": state.forecast_minutes,
+                    "forecastSource": state.forecast_source,
+                    "forecastRefRate": state.forecast_ref_rate,
+                    "forecastVwap": state.forecast_vwap,
                     "settledRubPerLot": settled_rub,
-                    "settledDate": state.settled_date,
+                    "settledDate": eff_settled_date,
                     "prevSettledRubPerLot": prev_hist_rub,
                     "avg10dRubPerLot": avg10,
                     "posDays10d": pos_days,
                     "negDays10d": neg_days,
                     "totalDays10d": len(hist_rub),
+                    "events": events,
                 }
             )
         return items

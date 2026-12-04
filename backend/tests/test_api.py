@@ -871,6 +871,13 @@ def test_perpetual_funding_calculation_and_snapshot(tmp_path: Path):
         assert "prevSettledRubPerLot" in f
         assert f["totalDays10d"] == 10
         assert f["avg10dRubPerLot"] > 0
+        assert isinstance(f.get("events"), list) and len(f["events"]) == 10
+        assert "time" in f["events"][0] and "date" in f["events"][0] and "rubPerLot" in f["events"][0]
+
+        fut_pane_id = r_fut.json()["pane"]["id"]
+        r_f_alert = client.put(f"/api/panes/{fut_pane_id}", json={"funding_alerts_enabled": True})
+        assert r_f_alert.status_code == 200
+        assert r_f_alert.json()["pane"]["config"]["funding_alerts_enabled"] is True
 
         # Stock spread has no funding overlay
         r_stk = client.post(
@@ -1076,3 +1083,26 @@ def test_load_more_history_endpoint(tmp_path: Path):
         assert len(new_candles) > len(initial_candles)
         assert new_candles[0]["time"] < old_oldest
         assert body["hasMore"] is True
+
+
+def test_usdrubf_eurrubf_two_stage_funding_formula():
+    from app.funding import FundingMonitor, apply_moex_swap_caps
+    from app.lot_sizes import InstrumentRegistry
+    from app.spread_engine import SpreadConfig
+
+    # Verify exact MOEX formula matches observed 2026-12-04 USDRUBF (-111.09 RUB) and EURRUBF (-134.90 RUB)
+    usd_rate = apply_moex_swap_caps(83.1846 - 83.3782, 82.84, 0.001, 0.0015)
+    assert round(usd_rate * 1000, 1) == -110.8  # -0.11076 * 1000
+    eur_rate = apply_moex_swap_caps(89.999 - 90.2736, 89.93, 0.001, 0.0015)
+    assert round(eur_rate * 1000, 1) == -134.9  # capped at -0.15% * 89.93 = -134.895
+
+    reg = InstrumentRegistry(enable_network=False)
+    mon = FundingMonitor(reg, enable_network=False)
+    import asyncio
+    asyncio.run(mon.ensure_initial(["USDRUBF", "EURRUBF"]))
+    cfg = SpreadConfig(mode="spread", instrument1="USDRUBF", instrument2="EURRUBF")
+    items = mon.build_pane_funding(cfg, 83.05, 90.07)
+    assert len(items) == 2
+    assert all(it["hasSpotForecast"] is True for it in items)
+    assert all(it["forecastSource"] == "otc_est" for it in items)
+    assert all(it["forecastRubPerLot"] is not None for it in items)

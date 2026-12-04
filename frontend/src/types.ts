@@ -100,6 +100,7 @@ export interface SpreadConfig {
   mtf_alert_lvl2?: boolean;
   mtf_alert_lvl3?: boolean;
   show_bid_ask?: boolean;
+  funding_alerts_enabled?: boolean;
 }
 
 export interface PaneInfo {
@@ -234,6 +235,12 @@ export type FundingStatusPhase =
   | 'overnight_mon'
   | 'weekend';
 
+export interface FundingEvent {
+  time: number;
+  date: string;
+  rubPerLot: number;
+}
+
 export interface FundingItem {
   symbol: string;
   legIndex: 1 | 2;
@@ -245,6 +252,9 @@ export interface FundingItem {
   primaryPct: number;
   forecastRubPerLot: number | null;
   forecastMinutes: number;
+  forecastSource?: 'spot' | 'cbrf_exact' | 'otc_est' | '';
+  forecastRefRate?: number | null;
+  forecastVwap?: number | null;
   settledRubPerLot: number | null;
   settledDate: string | null;
   prevSettledRubPerLot: number | null;
@@ -252,6 +262,7 @@ export interface FundingItem {
   posDays10d: number;
   negDays10d: number;
   totalDays10d: number;
+  events?: FundingEvent[];
 }
 
 export interface SpreadSnapshot {
