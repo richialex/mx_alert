@@ -20,6 +20,7 @@ from .spread_engine import (
     compute_single_snapshot,
     compute_spread_snapshot,
     extract_pane_tick,
+    is_moex_trading_time,
     spread_pair_key,
 )
 from .funding import FundingMonitor
@@ -297,6 +298,8 @@ class SpreadHub:
         for b in fetched:
             merged_map[b.time] = b
         merged = [merged_map[t] for t in sorted(merged_map)]
+        if self._provider.name in ("alor", "moex_iss") and tf <= 3600:
+            merged = [b for b in merged if is_moex_trading_time(b.time)]
         if len(merged) > bars_count:
             merged = merged[-bars_count:]
 
@@ -458,6 +461,8 @@ class SpreadHub:
                 loaded_q_bars = await asyncio.to_thread(
                     self._candle_cache.get_spread_quote_bars, new_pair_key, 10000
                 )
+                if self._provider.name in ("alor", "moex_iss"):
+                    loaded_q_bars = [qb for qb in loaded_q_bars if is_moex_trading_time(qb.time)]
 
             async with self._lock:
                 for key, bars, _ in fetched:
@@ -671,6 +676,10 @@ class SpreadHub:
             return float(raw) if raw is not None else None
 
     async def _on_quote(self, quote: Quote) -> None:
+        if quote.bid <= 0 or quote.ask <= 0 or quote.bid > quote.ask:
+            return
+        if self._provider.name in ("alor", "moex_iss") and not is_moex_trading_time(quote.ts):
+            return
         sym = quote.symbol.strip().upper()
         events_to_emit: list[tuple[str, dict[str, Any]]] = []
         tg_messages: list[tuple[int | None, str]] = []

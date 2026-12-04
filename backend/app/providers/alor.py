@@ -12,6 +12,7 @@ import httpx
 import websockets
 
 from ..lot_sizes import InstrumentRegistry
+from ..spread_engine import is_moex_trading_time
 from .base import Bar, BarCallback, MarketDataProvider, Quote, QuoteCallback
 
 logger = logging.getLogger(__name__)
@@ -164,6 +165,8 @@ class AlorProvider(MarketDataProvider):
         for item in raw_bars:
             ts = int(item.get("time", 0))
             if ts <= 0:
+                continue
+            if tf_sec <= 3600 and not is_moex_trading_time(ts):
                 continue
             bars.append(
                 Bar(
@@ -334,15 +337,18 @@ class AlorProvider(MarketDataProvider):
                             if isinstance(bid_raw, (int, float)) and isinstance(ask_raw, (int, float)):
                                 bid = float(bid_raw)
                                 ask = float(ask_raw)
-                                if bid > 0 and ask > 0:
+                                now_ts = time.time()
+                                if bid > 0 and ask > 0 and bid <= ask and is_moex_trading_time(now_ts):
                                     q_cb: QuoteCallback = self._quote_subs[q_sym]["callback"]
-                                    await q_cb(Quote(symbol=q_sym, bid=bid, ask=ask, ts=time.time()))
+                                    await q_cb(Quote(symbol=q_sym, bid=bid, ask=ask, ts=now_ts))
                             continue
                         key = self._guid_to_key.get(guid)
                         if not key or key not in self._subs:
                             continue
                         ts = int(data.get("time", 0))
                         if ts <= 0:
+                            continue
+                        if key[1] <= 3600 and not is_moex_trading_time(ts):
                             continue
                         bar = Bar(
                             time=ts,

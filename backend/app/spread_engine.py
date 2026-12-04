@@ -13,6 +13,12 @@ MSK = ZoneInfo("Europe/Moscow")
 MSK_OFFSET_SEC = 10800  # Europe/Moscow is permanently UTC+3 (no DST)
 
 
+def is_moex_trading_time(ts: float | int) -> bool:
+    """Return True during MOEX trading window (06:50:00..23:49:59 MSK), filtering post-close teardown spikes."""
+    sec_of_day = (int(ts) + MSK_OFFSET_SEC) % 86400
+    return 24600 <= sec_of_day < 85800
+
+
 @dataclass
 class SpreadConfig:
     mode: Literal["single", "spread"] = "spread"

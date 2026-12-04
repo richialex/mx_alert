@@ -10,6 +10,7 @@ from app.spread_engine import (
     align_pair_bars,
     compute_bid_ask_spread,
     compute_spread_snapshot,
+    is_moex_trading_time,
 )
 
 
@@ -173,3 +174,15 @@ def test_bid_ask_spread_math_aggregation_and_snapshot():
     assert len(snap["exitCandles"]) == 2
     assert snap["exitCandles"][1]["close"] == 198.8
     assert snap["lastPrice"] == 200.0
+
+
+def test_is_moex_trading_time_boundaries():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    msk = ZoneInfo("Europe/Moscow")
+    assert is_moex_trading_time(datetime(2026, 12, 4, 6, 49, 59, tzinfo=msk).timestamp()) is False
+    assert is_moex_trading_time(datetime(2026, 12, 4, 6, 50, 0, tzinfo=msk).timestamp()) is True
+    assert is_moex_trading_time(datetime(2026, 12, 4, 23, 49, 59, tzinfo=msk).timestamp()) is True
+    assert is_moex_trading_time(datetime(2026, 12, 4, 23, 50, 0, tzinfo=msk).timestamp()) is False
+    assert is_moex_trading_time(datetime(2026, 12, 5, 0, 5, 0, tzinfo=msk).timestamp()) is False

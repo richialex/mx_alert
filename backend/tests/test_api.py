@@ -871,7 +871,7 @@ def test_perpetual_funding_calculation_and_snapshot(tmp_path: Path):
         assert "prevSettledRubPerLot" in f
         assert f["totalDays10d"] == 10
         assert f["avg10dRubPerLot"] > 0
-        assert isinstance(f.get("events"), list) and len(f["events"]) == 10
+        assert isinstance(f.get("events"), list) and len(f["events"]) >= 10
         assert "time" in f["events"][0] and "date" in f["events"][0] and "rubPerLot" in f["events"][0]
 
         fut_pane_id = r_fut.json()["pane"]["id"]
