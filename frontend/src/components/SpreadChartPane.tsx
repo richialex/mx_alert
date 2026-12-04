@@ -2055,20 +2055,8 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
           <span className="pane-meta">
             {isSingle ? '1 тикер' : `${cfg.spread_type === 'Divide' ? '÷' : '−'} ×${cfg.multiplier}`}
           </span>
-          {!isSingle && snapshot?.bidAsk ? (
-            <span className="pane-ba-prices">
-              <span className="ba-entry" title="Купить спред (Ask1 / Bid2)">
-                Купить {snapshot.bidAsk.entry.toFixed(3)}
-              </span>
-              <span className="ba-exit" title="Продать спред (Bid1 / Ask2)">
-                Продать {snapshot.bidAsk.exit.toFixed(3)}
-              </span>
-            </span>
-          ) : (
-            snapshot?.lastPrice !== null &&
-            snapshot?.lastPrice !== undefined && (
-              <span className="pane-price">{snapshot.lastPrice.toFixed(3)}</span>
-            )
+          {snapshot?.lastPrice !== null && snapshot?.lastPrice !== undefined && (
+            <span className="pane-price">{snapshot.lastPrice.toFixed(3)}</span>
           )}
         </div>
 

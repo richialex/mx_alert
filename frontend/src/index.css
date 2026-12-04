@@ -569,15 +569,6 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-.pane-ba-prices {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
 .pane-history-loading {
   position: absolute;
   top: 8px;
@@ -590,14 +581,6 @@ body,
   border: 1px solid var(--table-border);
   border-radius: 4px;
   padding: 2px 7px;
-}
-
-.ba-entry {
-  color: #14b8a6;
-}
-
-.ba-exit {
-  color: #ef5350;
 }
 
 .pane-actions {
