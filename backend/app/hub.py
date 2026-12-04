@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from typing import Any
 
@@ -10,12 +11,14 @@ from starlette.websockets import WebSocketState
 
 from .candle_cache import CandleCache
 from .db import Database, PaneRecord
-from .providers.base import Bar, MarketDataProvider
+from .providers.base import Bar, MarketDataProvider, Quote, SpreadQuoteBar
 from .spread_engine import (
     SpreadConfig,
+    compute_bid_ask_spread,
     compute_single_snapshot,
     compute_spread_snapshot,
     extract_pane_tick,
+    spread_pair_key,
 )
 from .funding import FundingMonitor
 from .lot_sizes import InstrumentRegistry
@@ -70,9 +73,18 @@ class SpreadHub:
         self._stream_panes: dict[tuple[str, int], set[str]] = defaultdict(set)
         self._pane_streams: dict[str, set[tuple[str, int]]] = defaultdict(set)
         self._snapshots: dict[str, dict[str, Any]] = {}
-        self._sent_mtf_sigs: dict[str, tuple[int, set[tuple[str, int]]]] = {}
+        self._last_mtf_closed_bar: dict[str, int] = {}
         self._ws_clients: dict[str, set[WebSocket]] = defaultdict(set)
         self._dirty_panes: set[str] = set()
+        self._latest_quotes: dict[str, Quote] = {}
+        self._quote_sym_panes: dict[str, set[str]] = defaultdict(set)
+        self._pane_quote_syms: dict[str, set[str]] = defaultdict(set)
+        self._pair_panes: dict[str, set[str]] = defaultdict(set)
+        self._pane_pair_key: dict[str, str] = {}
+        self._pair_cfgs: dict[str, SpreadConfig] = {}
+        self._pair_quote_bars: dict[str, list[SpreadQuoteBar]] = {}
+        self._dirty_quote_bars: dict[str, dict[int, SpreadQuoteBar]] = defaultdict(dict)
+        self._last_quote_prune_at: float = 0.0
         self._lock = asyncio.Lock()
         self._sync_lock = asyncio.Lock()
         self._warmup_task: asyncio.Task[None] | None = None
@@ -229,15 +241,37 @@ class SpreadHub:
         if self._candle_cache is None:
             return
         async with self._lock:
-            if not self._dirty_bars:
-                return
-            batches = {key: list(by_ts.values()) for key, by_ts in self._dirty_bars.items() if by_ts}
+            batches = (
+                {key: list(by_ts.values()) for key, by_ts in self._dirty_bars.items() if by_ts}
+                if self._dirty_bars
+                else {}
+            )
             self._dirty_bars.clear()
+            q_batches = (
+                {pk: list(by_ts.values()) for pk, by_ts in self._dirty_quote_bars.items() if by_ts}
+                if self._dirty_quote_bars
+                else {}
+            )
+            self._dirty_quote_bars.clear()
+            now_m = time.monotonic()
+            should_prune_quotes = bool(q_batches) and (now_m - self._last_quote_prune_at >= 3600.0)
+            if should_prune_quotes:
+                self._last_quote_prune_at = now_m
         if batches:
             try:
                 await asyncio.to_thread(self._candle_cache.upsert_bars_batch, batches, prune=False)
             except Exception as exc:
                 logger.warning("Failed flushing dirty bars to cache: %s", exc)
+        if q_batches:
+            try:
+                await asyncio.to_thread(
+                    self._candle_cache.upsert_spread_quote_bars_batch,
+                    q_batches,
+                    90,
+                    should_prune_quotes,
+                )
+            except Exception as exc:
+                logger.warning("Failed flushing dirty quote bars to cache: %s", exc)
 
     async def _cache_flush_loop(self) -> None:
         while not self._closed:
@@ -247,19 +281,11 @@ class SpreadHub:
             await self._flush_dirty_bars_to_cache()
 
     def _seed_mtf_sigs_from_snapshot_locked(self, pane_id: str, snapshot: dict[str, Any]) -> None:
-        candles = snapshot.get("candles") or []
-        if not candles:
-            self._sent_mtf_sigs.pop(pane_id, None)
-            return
-        bar_ts = int(candles[-1]["time"])
-        trs = snapshot.get("transitions") or []
-        sent: set[tuple[str, int]] = set()
-        for tr in trs:
-            d = str(tr["direction"])
-            lvl = int(tr["level"])
-            for l in range(1, lvl + 1):
-                sent.add((d, l))
-        self._sent_mtf_sigs[pane_id] = (bar_ts, sent)
+        closed_ts = snapshot.get("closedBarTime")
+        if closed_ts is not None:
+            self._last_mtf_closed_bar[pane_id] = int(closed_ts)
+        else:
+            self._last_mtf_closed_bar.pop(pane_id, None)
 
     async def sync_pane_subscriptions(self, pane: PaneRecord) -> dict[str, Any]:
         async with self._sync_lock:
@@ -275,6 +301,15 @@ class SpreadHub:
 
             to_unsubscribe: list[tuple[str, int]] = []
             to_fetch: list[tuple[str, int, bool]] = []
+            needed_quote_syms: set[str] = (
+                {cfg.instrument1.strip().upper(), cfg.instrument2.strip().upper()}
+                if cfg.mode != "single"
+                else set()
+            )
+            new_pair_key: str | None = spread_pair_key(cfg) if cfg.mode != "single" else None
+            quotes_to_unsub: list[str] = []
+            quotes_to_sub: list[str] = []
+            need_load_quote_bars = False
 
             async with self._lock:
                 old = self._pane_streams.get(pane.id, set())
@@ -296,8 +331,40 @@ class SpreadHub:
                     if key not in self._bars or bars_count > prev_requested:
                         to_fetch.append((sym.upper(), tf, key not in self._bars))
 
+                old_q = self._pane_quote_syms.get(pane.id, set())
+                for qsym in old_q - needed_quote_syms:
+                    self._quote_sym_panes[qsym].discard(pane.id)
+                    if not self._quote_sym_panes[qsym]:
+                        self._quote_sym_panes.pop(qsym, None)
+                        self._latest_quotes.pop(qsym, None)
+                        quotes_to_unsub.append(qsym)
+                self._pane_quote_syms[pane.id] = set(needed_quote_syms)
+                for qsym in needed_quote_syms:
+                    was_empty = not self._quote_sym_panes.get(qsym)
+                    self._quote_sym_panes[qsym].add(pane.id)
+                    if was_empty:
+                        quotes_to_sub.append(qsym)
+
+                old_pk = self._pane_pair_key.get(pane.id)
+                if old_pk and old_pk != new_pair_key:
+                    self._pair_panes[old_pk].discard(pane.id)
+                    if not self._pair_panes[old_pk]:
+                        self._pair_panes.pop(old_pk, None)
+                        self._pair_quote_bars.pop(old_pk, None)
+                        self._pair_cfgs.pop(old_pk, None)
+                if new_pair_key is not None:
+                    self._pane_pair_key[pane.id] = new_pair_key
+                    self._pair_panes[new_pair_key].add(pane.id)
+                    self._pair_cfgs[new_pair_key] = cfg
+                    if new_pair_key not in self._pair_quote_bars:
+                        need_load_quote_bars = True
+                else:
+                    self._pane_pair_key.pop(pane.id, None)
+
             for sym, tf in to_unsubscribe:
                 await self._provider.unsubscribe(sym, tf)
+            for qsym in quotes_to_unsub:
+                await self._provider.unsubscribe_quotes(qsym)
 
             await self._lot_registry.ensure_symbol(cfg.instrument1)
             if cfg.mode != "single":
@@ -316,23 +383,35 @@ class SpreadHub:
                 bars = await self._load_stream_history(sym, tf, bars_count=bars_count)
                 fetched.append(((sym, tf), bars, is_new))
 
+            loaded_q_bars: list[SpreadQuoteBar] | None = None
+            if need_load_quote_bars and new_pair_key is not None and self._candle_cache is not None:
+                loaded_q_bars = await asyncio.to_thread(
+                    self._candle_cache.get_spread_quote_bars, new_pair_key, 10000
+                )
+
             async with self._lock:
                 for key, bars, _ in fetched:
                     if key in self._stream_panes and self._stream_panes[key]:
                         self._bars[key] = bars
                         self._stream_requested_bars[key] = max(self._stream_requested_bars.get(key, 0), bars_count)
+                if new_pair_key is not None and new_pair_key not in self._pair_quote_bars:
+                    self._pair_quote_bars[new_pair_key] = loaded_q_bars if loaded_q_bars is not None else []
                 snapshot = self._recompute_pane_locked(pane)
                 self._seed_mtf_sigs_from_snapshot_locked(pane.id, snapshot)
 
             for key, _, is_new in fetched:
                 if is_new and key in self._stream_panes and self._stream_panes[key]:
                     await self._provider.subscribe(key[0], key[1], self._on_bar)
+            for qsym in quotes_to_sub:
+                if qsym in self._quote_sym_panes and self._quote_sym_panes[qsym]:
+                    await self._provider.subscribe_quotes(qsym, self._on_quote)
 
             return snapshot
 
     async def remove_pane(self, pane_id: str) -> None:
         async with self._sync_lock:
             to_unsubscribe: list[tuple[str, int]] = []
+            quotes_to_unsub: list[str] = []
             async with self._lock:
                 self._dirty_panes.discard(pane_id)
                 old = self._pane_streams.pop(pane_id, set())
@@ -343,15 +422,41 @@ class SpreadHub:
                         self._bars.pop(key, None)
                         self._stream_requested_bars.pop(key, None)
                         to_unsubscribe.append(key)
+                old_q = self._pane_quote_syms.pop(pane_id, set())
+                for qsym in old_q:
+                    self._quote_sym_panes[qsym].discard(pane_id)
+                    if not self._quote_sym_panes[qsym]:
+                        self._quote_sym_panes.pop(qsym, None)
+                        self._latest_quotes.pop(qsym, None)
+                        quotes_to_unsub.append(qsym)
+                old_pk = self._pane_pair_key.pop(pane_id, None)
+                if old_pk:
+                    self._pair_panes[old_pk].discard(pane_id)
+                    if not self._pair_panes[old_pk]:
+                        self._pair_panes.pop(old_pk, None)
+                        self._pair_quote_bars.pop(old_pk, None)
+                        self._pair_cfgs.pop(old_pk, None)
                 self._snapshots.pop(pane_id, None)
-                self._sent_mtf_sigs.pop(pane_id, None)
+                self._last_mtf_closed_bar.pop(pane_id, None)
             for sym, tf in to_unsubscribe:
                 await self._provider.unsubscribe(sym, tf)
+            for qsym in quotes_to_unsub:
+                await self._provider.unsubscribe_quotes(qsym)
 
     async def ensure_pane_ready(self, pane: PaneRecord) -> dict[str, Any]:
         if pane.id in self._snapshots:
             return self._snapshots[pane.id]
         return await self.sync_pane_subscriptions(pane)
+
+    def _live_bid_ask_locked(self, cfg: SpreadConfig) -> dict[str, float] | None:
+        if cfg.mode == "single":
+            return None
+        q1 = self._latest_quotes.get(cfg.instrument1.strip().upper())
+        q2 = self._latest_quotes.get(cfg.instrument2.strip().upper())
+        if q1 is None or q2 is None or q1.bid <= 0 or q1.ask <= 0 or q2.bid <= 0 or q2.ask <= 0:
+            return None
+        entry, exit_, mid = compute_bid_ask_spread(cfg, q1.bid, q1.ask, q2.bid, q2.ask)
+        return {"entry": entry, "exit": exit_, "mid": mid}
 
     def _recompute_pane_locked(self, pane: PaneRecord) -> dict[str, Any]:
         cfg = SpreadConfig.from_dict(pane.config)
@@ -368,6 +473,7 @@ class SpreadHub:
                 b1[-1].close if b1 else None,
                 b2[-1].close if b2 else None,
             )
+            pk = spread_pair_key(cfg)
             snapshot = compute_spread_snapshot(
                 b1,
                 b2,
@@ -379,6 +485,8 @@ class SpreadHub:
                 market1=m1.market_type,
                 market2=m2.market_type,
                 funding=funding,
+                quote_bars=self._pair_quote_bars.get(pk),
+                live_bid_ask=self._live_bid_ask_locked(cfg),
             )
         self._snapshots[pane.id] = snapshot
         return snapshot
@@ -419,15 +527,141 @@ class SpreadHub:
             return None
         return self._compute_close_price(cfg, b1[-1].close, b2[-1].close)
 
-    async def get_pane_last_price(self, pane: PaneRecord) -> float | None:
+    async def get_pane_last_price(self, pane: PaneRecord, trigger_source: str = "mid") -> float | None:
         await self.ensure_pane_ready(pane)
         async with self._lock:
-            px = self._display_last_price_locked(SpreadConfig.from_dict(pane.config))
+            cfg = SpreadConfig.from_dict(pane.config)
+            live_ba = self._live_bid_ask_locked(cfg)
+            if live_ba is not None:
+                key = trigger_source if trigger_source in ("mid", "entry", "exit") else "mid"
+                return float(live_ba[key])
+            px = self._display_last_price_locked(cfg)
             if px is not None:
                 return px
             snap = self._snapshots.get(pane.id)
             raw = snap.get("lastPrice") if snap else None
             return float(raw) if raw is not None else None
+
+    async def _on_quote(self, quote: Quote) -> None:
+        sym = quote.symbol.strip().upper()
+        events_to_emit: list[tuple[str, dict[str, Any]]] = []
+        tg_messages: list[tuple[int | None, str]] = []
+
+        async with self._lock:
+            self._latest_quotes[sym] = quote
+            pane_ids = list(self._quote_sym_panes.get(sym, set()))
+            if not pane_ids:
+                return
+
+            bar_ts = (int(quote.ts) // 60) * 60
+            pair_vals: dict[str, tuple[float, float, float]] = {}
+
+            for pid in pane_ids:
+                pk = self._pane_pair_key.get(pid)
+                if not pk:
+                    continue
+                if pk not in pair_vals:
+                    cfg = self._pair_cfgs.get(pk)
+                    if cfg is None:
+                        continue
+                    live_ba = self._live_bid_ask_locked(cfg)
+                    if live_ba is None:
+                        continue
+                    entry_px = live_ba["entry"]
+                    exit_px = live_ba["exit"]
+                    mid_px = live_ba["mid"]
+                    pair_vals[pk] = (entry_px, exit_px, mid_px)
+
+                    q_series = self._pair_quote_bars.setdefault(pk, [])
+                    if q_series and q_series[-1].time == bar_ts:
+                        cur_bar = q_series[-1]
+                        cur_bar.entry_high = max(cur_bar.entry_high, entry_px)
+                        cur_bar.entry_low = min(cur_bar.entry_low, entry_px)
+                        cur_bar.entry_close = entry_px
+                        cur_bar.exit_high = max(cur_bar.exit_high, exit_px)
+                        cur_bar.exit_low = min(cur_bar.exit_low, exit_px)
+                        cur_bar.exit_close = exit_px
+                        updated_bar = cur_bar
+                    elif not q_series or bar_ts > q_series[-1].time:
+                        updated_bar = SpreadQuoteBar(
+                            time=bar_ts,
+                            entry_open=entry_px,
+                            entry_high=entry_px,
+                            entry_low=entry_px,
+                            entry_close=entry_px,
+                            exit_open=exit_px,
+                            exit_high=exit_px,
+                            exit_low=exit_px,
+                            exit_close=exit_px,
+                        )
+                        q_series.append(updated_bar)
+                        if len(q_series) > 5000:
+                            del q_series[: len(q_series) - 5000]
+                    else:
+                        updated_bar = None
+                    if updated_bar is not None and self._candle_cache is not None:
+                        self._dirty_quote_bars[pk][bar_ts] = updated_bar
+
+                vals = pair_vals.get(pk)
+                if vals is None:
+                    continue
+                self._dirty_panes.add(pid)
+                if self._provider.is_catching_up:
+                    continue
+
+                active_alerts = self._db.get_pane_active_alerts(pid)
+                if not active_alerts:
+                    continue
+                pane = self._db.get_pane(pid)
+                if pane is None:
+                    continue
+                cfg = SpreadConfig.from_dict(pane.config)
+                user = self._db.get_user(pane.user_id)
+                chat_id = user.telegram_id if user else None
+                entry_px, exit_px, mid_px = vals
+                pair_label = f"{cfg.instrument1}/{cfg.instrument2}"
+
+                for alert in active_alerts:
+                    if alert.trigger_source == "entry":
+                        check_px = entry_px
+                        src_label = " (Вход)"
+                    elif alert.trigger_source == "exit":
+                        check_px = exit_px
+                        src_label = " (Выход)"
+                    else:
+                        check_px = mid_px
+                        src_label = ""
+                    hit = check_px >= alert.price if alert.direction == "above" else check_px <= alert.price
+                    if hit:
+                        self._db.mark_alert_triggered(alert.id)
+                        msg_text = (
+                            f"🔔 <b>Алерт {pair_label}{src_label}</b>: "
+                            f"спред пересёк <b>{alert.price:.4f}</b> "
+                            f"(текущий: <b>{check_px:.4f}</b>)"
+                        )
+                        toast_text = (
+                            f"Алерт {pair_label}{src_label}: спред пересёк {alert.price:.4f} (текущий: {check_px:.4f})"
+                        )
+                        tg_messages.append((chat_id, msg_text))
+                        events_to_emit.append(
+                            (
+                                pane.user_id,
+                                {
+                                    "type": "alert_triggered",
+                                    "alertId": alert.id,
+                                    "paneId": pane.id,
+                                    "price": alert.price,
+                                    "currentPrice": check_px,
+                                    "pair": pair_label,
+                                    "message": toast_text,
+                                },
+                            )
+                        )
+
+        for chat_id, text in tg_messages:
+            await self._notifier.send_message(chat_id, text)
+        for user_id, payload in events_to_emit:
+            await self.broadcast_user(user_id, payload)
 
     async def _on_bar(self, symbol: str, tf_sec: int, bar: Bar) -> None:
         key = (symbol.upper(), tf_sec)
@@ -469,6 +703,8 @@ class SpreadHub:
                 if not active_alerts:
                     continue
                 cfg = SpreadConfig.from_dict(pane.config)
+                if cfg.mode != "single" and self._live_bid_ask_locked(cfg) is not None:
+                    continue
                 last_px = self._live_alert_price_locked(cfg)
                 if last_px is None:
                     continue
@@ -554,48 +790,48 @@ class SpreadHub:
                             )
                         )
 
-                    if cfg.has_any_mtf_alert_enabled and snapshot.get("transitions") and snapshot["candles"]:
-                        enabled_trs = [
-                            tr
-                            for tr in snapshot["transitions"]
-                            if cfg.is_mtf_level_enabled(int(tr["level"]))
-                        ]
-                        if enabled_trs:
-                            bar_ts = int(snapshot["candles"][-1]["time"])
-                            prev_entry = self._sent_mtf_sigs.get(pane.id)
-                            sent_set = prev_entry[1] if (prev_entry is not None and prev_entry[0] == bar_ts) else set()
-                            unsent_trs = [
-                                tr
-                                for tr in enabled_trs
-                                if (str(tr["direction"]), int(tr["level"])) not in sent_set
-                            ]
-                            if unsent_trs:
-                                top_tr = max(unsent_trs, key=lambda t: int(t["level"]))
-                                lvl = int(top_tr["level"])
-                                direction = str(top_tr["direction"])
-                                last_px = float(snapshot.get("lastPrice") or 0.0)
-                                for l in range(1, lvl + 1):
-                                    sent_set.add((direction, l))
-                                self._sent_mtf_sigs[pane.id] = (bar_ts, sent_set)
-                                pair_label = f"{cfg.instrument1}/{cfg.instrument2}"
-                                msg_text, toast_text = format_mtf_signal_messages(
-                                    pair_label, direction, lvl, last_px
-                                )
-                                user = self._db.get_user(pane.user_id)
-                                chat_id = user.telegram_id if user else None
-                                tg_messages.append((chat_id, msg_text))
-                                if has_ws:
-                                    events_to_emit.append(
-                                        (
-                                            pane.user_id,
-                                            {
-                                                "type": "mtf_signal",
-                                                "paneId": pane.id,
-                                                "pair": pair_label,
-                                                "message": toast_text,
-                                            },
-                                        )
+                    if cfg.has_any_mtf_alert_enabled:
+                        closed_ts = snapshot.get("closedBarTime")
+                        if closed_ts is not None:
+                            closed_ts_int = int(closed_ts)
+                            prev_closed_ts = self._last_mtf_closed_bar.get(pane.id)
+                            if prev_closed_ts is None:
+                                self._last_mtf_closed_bar[pane.id] = closed_ts_int
+                            elif closed_ts_int > prev_closed_ts:
+                                self._last_mtf_closed_bar[pane.id] = closed_ts_int
+                                enabled_trs = [
+                                    tr
+                                    for tr in (snapshot.get("closedTransitions") or [])
+                                    if cfg.is_mtf_level_enabled(int(tr["level"]))
+                                ]
+                                if enabled_trs:
+                                    top_tr = max(enabled_trs, key=lambda t: int(t["level"]))
+                                    lvl = int(top_tr["level"])
+                                    direction = str(top_tr["direction"])
+                                    closed_px = (
+                                        float(snapshot["closedPrice"])
+                                        if snapshot.get("closedPrice") is not None
+                                        else float(snapshot.get("lastPrice") or 0.0)
                                     )
+                                    pair_label = f"{cfg.instrument1}/{cfg.instrument2}"
+                                    msg_text, toast_text = format_mtf_signal_messages(
+                                        pair_label, direction, lvl, closed_px
+                                    )
+                                    user = self._db.get_user(pane.user_id)
+                                    chat_id = user.telegram_id if user else None
+                                    tg_messages.append((chat_id, msg_text))
+                                    if has_ws:
+                                        events_to_emit.append(
+                                            (
+                                                pane.user_id,
+                                                {
+                                                    "type": "mtf_signal",
+                                                    "paneId": pane.id,
+                                                    "pair": pair_label,
+                                                    "message": toast_text,
+                                                },
+                                            )
+                                        )
 
             for chat_id, text in tg_messages:
                 await self._notifier.send_message(chat_id, text)

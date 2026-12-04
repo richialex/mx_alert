@@ -12,7 +12,7 @@ import httpx
 import websockets
 
 from ..lot_sizes import InstrumentRegistry
-from .base import Bar, BarCallback, MarketDataProvider
+from .base import Bar, BarCallback, MarketDataProvider, Quote, QuoteCallback
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +65,8 @@ class AlorProvider(MarketDataProvider):
 
         self._subs: dict[tuple[str, int], dict[str, Any]] = {}
         self._guid_to_key: dict[str, tuple[str, int]] = {}
+        self._quote_subs: dict[str, dict[str, Any]] = {}
+        self._quote_guid_to_sym: dict[str, str] = {}
         self._ws: Any = None
         self._ws_connected: bool = False
         self._ws_task: asyncio.Task[None] | None = None
@@ -74,7 +76,7 @@ class AlorProvider(MarketDataProvider):
 
     @property
     def is_connected(self) -> bool:
-        return self._ws_connected or not self._subs
+        return self._ws_connected or (not self._subs and not self._quote_subs)
 
     @property
     def is_catching_up(self) -> bool:
@@ -256,9 +258,26 @@ class AlorProvider(MarketDataProvider):
         }
         await self._ws.send(json.dumps(frame))
 
+    async def _send_quote_subscribe_frame(self, symbol: str, guid: str) -> None:
+        if self._ws is None:
+            return
+        meta = self._registry.resolve(symbol)
+        code, board = meta.alor_code, meta.board
+        jwt = await self._ensure_jwt()
+        frame = {
+            "opcode": "QuotesSubscribe",
+            "exchange": self._exchange,
+            "code": code,
+            "instrumentGroup": board,
+            "format": "Simple",
+            "guid": guid,
+            "token": jwt,
+        }
+        await self._ws.send(json.dumps(frame))
+
     async def _ws_loop(self) -> None:
         backoff = 1.0
-        while not self._closed and self._subs:
+        while not self._closed and (self._subs or self._quote_subs):
             try:
                 async with websockets.connect(
                     self.WS_URL,
@@ -274,9 +293,16 @@ class AlorProvider(MarketDataProvider):
                     self._has_connected_once = True
                     if is_reconnect:
                         self._reconnect_grace_until = time.monotonic() + 2.0
-                    logger.info("Connected to Alor WebSocket (%d streams, reconnect=%s)", len(self._subs), is_reconnect)
+                    logger.info(
+                        "Connected to Alor WebSocket (%d bar streams, %d quote streams, reconnect=%s)",
+                        len(self._subs),
+                        len(self._quote_subs),
+                        is_reconnect,
+                    )
                     for key, entry in list(self._subs.items()):
                         await self._send_subscribe_frame(key, entry["guid"], skip_history=not is_reconnect)
+                    for sym, entry in list(self._quote_subs.items()):
+                        await self._send_quote_subscribe_frame(sym, entry["guid"])
 
                     async for raw in ws:
                         if self._closed:
@@ -297,6 +323,17 @@ class AlorProvider(MarketDataProvider):
                         guid = msg.get("guid")
                         data = msg.get("data")
                         if not guid or not isinstance(data, dict):
+                            continue
+                        q_sym = self._quote_guid_to_sym.get(guid)
+                        if q_sym and q_sym in self._quote_subs:
+                            bid_raw = data.get("bid")
+                            ask_raw = data.get("ask")
+                            if isinstance(bid_raw, (int, float)) and isinstance(ask_raw, (int, float)):
+                                bid = float(bid_raw)
+                                ask = float(ask_raw)
+                                if bid > 0 and ask > 0:
+                                    q_cb: QuoteCallback = self._quote_subs[q_sym]["callback"]
+                                    await q_cb(Quote(symbol=q_sym, bid=bid, ask=ask, ts=time.time()))
                             continue
                         key = self._guid_to_key.get(guid)
                         if not key or key not in self._subs:
@@ -321,7 +358,7 @@ class AlorProvider(MarketDataProvider):
             finally:
                 self._ws = None
                 self._ws_connected = False
-            if not self._closed and self._subs:
+            if not self._closed and (self._subs or self._quote_subs):
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30.0)
 
@@ -347,6 +384,35 @@ class AlorProvider(MarketDataProvider):
             return
         guid = entry["guid"]
         self._guid_to_key.pop(guid, None)
+        if self._ws is not None:
+            try:
+                jwt = await self._ensure_jwt()
+                await self._ws.send(json.dumps({"opcode": "unsubscribe", "guid": guid, "token": jwt}))
+            except Exception:
+                pass
+
+    async def subscribe_quotes(self, symbol: str, callback: QuoteCallback) -> None:
+        sym = symbol.strip().upper()
+        if sym in self._quote_subs:
+            self._quote_subs[sym]["callback"] = callback
+            return
+        guid = str(uuid.uuid4())
+        self._quote_subs[sym] = {"guid": guid, "callback": callback}
+        self._quote_guid_to_sym[guid] = sym
+        self._ensure_ws_loop()
+        if self._ws is not None:
+            try:
+                await self._send_quote_subscribe_frame(sym, guid)
+            except Exception as exc:
+                logger.warning("Failed immediate Alor quote subscribe for %s: %s", sym, exc)
+
+    async def unsubscribe_quotes(self, symbol: str) -> None:
+        sym = symbol.strip().upper()
+        entry = self._quote_subs.pop(sym, None)
+        if not entry:
+            return
+        guid = entry["guid"]
+        self._quote_guid_to_sym.pop(guid, None)
         if self._ws is not None:
             try:
                 jwt = await self._ensure_jwt()

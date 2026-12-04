@@ -106,6 +106,7 @@ class AlertRecord:
     created_at: int
     triggered_at: int | None
     style: dict[str, Any] = field(default_factory=dict)
+    trigger_source: str = "mid"
 
 
 @dataclass
@@ -186,6 +187,8 @@ class Database:
             alert_cols = {r["name"] for r in cur.execute("PRAGMA table_info(alerts)").fetchall()}
             if "style_json" not in alert_cols:
                 cur.execute("ALTER TABLE alerts ADD COLUMN style_json TEXT")
+            if "trigger_source" not in alert_cols:
+                cur.execute("ALTER TABLE alerts ADD COLUMN trigger_source TEXT NOT NULL DEFAULT 'mid'")
             self._conn.commit()
 
     def close(self) -> None:
@@ -211,7 +214,10 @@ class Database:
         )
 
     def _row_to_alert(self, row: sqlite3.Row) -> AlertRecord:
-        raw_style = row["style_json"] if "style_json" in row.keys() else None
+        keys = row.keys()
+        raw_style = row["style_json"] if "style_json" in keys else None
+        raw_source = row["trigger_source"] if "trigger_source" in keys else None
+        trigger_source = str(raw_source) if raw_source in ("mid", "entry", "exit") else "mid"
         return AlertRecord(
             id=row["id"],
             user_id=row["user_id"],
@@ -222,6 +228,7 @@ class Database:
             created_at=row["created_at"],
             triggered_at=row["triggered_at"],
             style=json.loads(raw_style) if raw_style else {},
+            trigger_source=trigger_source,
         )
 
     def _row_to_drawing(self, row: sqlite3.Row) -> DrawingRecord:
@@ -423,6 +430,34 @@ class Database:
             self._conn.commit()
             return deleted
 
+    def move_or_swap_pane_slot(self, user_id: str, pane_id: str, target_slot: int) -> list[PaneRecord]:
+        if target_slot < 0 or target_slot >= 6:
+            raise ValueError("slot_index must be between 0 and 5")
+        with self._lock:
+            cur = self._conn.cursor()
+            pane_a = cur.execute(
+                "SELECT id, slot_index FROM panes WHERE id = ? AND user_id = ?",
+                (pane_id, user_id),
+            ).fetchone()
+            if not pane_a:
+                raise KeyError("Pane not found")
+            old_slot = int(pane_a["slot_index"])
+            if old_slot == target_slot:
+                return self.get_user_panes(user_id)
+
+            pane_b = cur.execute(
+                "SELECT id FROM panes WHERE user_id = ? AND slot_index = ?",
+                (user_id, target_slot),
+            ).fetchone()
+            if pane_b:
+                cur.execute("UPDATE panes SET slot_index = -1 WHERE id = ?", (pane_id,))
+                cur.execute("UPDATE panes SET slot_index = ? WHERE id = ?", (old_slot, pane_b["id"]))
+                cur.execute("UPDATE panes SET slot_index = ? WHERE id = ?", (target_slot, pane_id))
+            else:
+                cur.execute("UPDATE panes SET slot_index = ? WHERE id = ?", (target_slot, pane_id))
+            self._conn.commit()
+            return self.get_user_panes(user_id)
+
     def create_alert(
         self,
         user_id: str,
@@ -430,18 +465,20 @@ class Database:
         price: float,
         direction: str,
         style: dict[str, Any] | None = None,
+        trigger_source: str = "mid",
     ) -> AlertRecord:
         alert_id = uuid.uuid4().hex
         now = int(time.time())
         style_json = json.dumps(style) if style else None
+        src = trigger_source if trigger_source in ("mid", "entry", "exit") else "mid"
         with self._lock:
             cur = self._conn.cursor()
             cur.execute(
                 """
-                INSERT INTO alerts (id, user_id, pane_id, price, direction, active, created_at, triggered_at, style_json)
-                VALUES (?, ?, ?, ?, ?, 1, ?, NULL, ?)
+                INSERT INTO alerts (id, user_id, pane_id, price, direction, active, created_at, triggered_at, style_json, trigger_source)
+                VALUES (?, ?, ?, ?, ?, 1, ?, NULL, ?, ?)
                 """,
-                (alert_id, user_id, pane_id, float(price), direction, now, style_json),
+                (alert_id, user_id, pane_id, float(price), direction, now, style_json, src),
             )
             self._conn.commit()
             row = cur.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
@@ -482,19 +519,23 @@ class Database:
         price: float,
         direction: str,
         style: dict[str, Any] | None = None,
+        trigger_source: str | None = None,
     ) -> AlertRecord | None:
         with self._lock:
             cur = self._conn.cursor()
+            sets = ["price = ?", "direction = ?"]
+            params: list[Any] = [float(price), direction]
             if style is not None:
-                cur.execute(
-                    "UPDATE alerts SET price = ?, direction = ?, style_json = ? WHERE id = ? AND user_id = ? AND active = 1",
-                    (float(price), direction, json.dumps(style) if style else None, alert_id, user_id),
-                )
-            else:
-                cur.execute(
-                    "UPDATE alerts SET price = ?, direction = ? WHERE id = ? AND user_id = ? AND active = 1",
-                    (float(price), direction, alert_id, user_id),
-                )
+                sets.append("style_json = ?")
+                params.append(json.dumps(style) if style else None)
+            if trigger_source in ("mid", "entry", "exit"):
+                sets.append("trigger_source = ?")
+                params.append(trigger_source)
+            params.extend([alert_id, user_id])
+            cur.execute(
+                f"UPDATE alerts SET {', '.join(sets)} WHERE id = ? AND user_id = ? AND active = 1",
+                params,
+            )
             self._conn.commit()
             if cur.rowcount == 0:
                 return None

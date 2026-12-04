@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
-from .providers.base import Bar
+from .providers.base import Bar, SpreadQuoteBar
 
 
 class CandleCache:
@@ -34,6 +35,19 @@ class CandleCache:
                     c REAL NOT NULL,
                     v REAL NOT NULL DEFAULT 0,
                     PRIMARY KEY (symbol, tf_sec, ts)
+                );
+                CREATE TABLE IF NOT EXISTS spread_quote_candles (
+                    pair_key TEXT NOT NULL,
+                    ts INTEGER NOT NULL,
+                    entry_o REAL NOT NULL,
+                    entry_h REAL NOT NULL,
+                    entry_l REAL NOT NULL,
+                    entry_c REAL NOT NULL,
+                    exit_o REAL NOT NULL,
+                    exit_h REAL NOT NULL,
+                    exit_l REAL NOT NULL,
+                    exit_c REAL NOT NULL,
+                    PRIMARY KEY (pair_key, ts)
                 );
                 """
             )
@@ -113,5 +127,78 @@ class CandleCache:
                             "DELETE FROM candles WHERE symbol = ? AND tf_sec = ? AND ts < ?",
                             (sym, tf, int(cutoff_row["ts"])),
                         )
+            self._conn.commit()
+        return len(rows)
+
+    def get_spread_quote_bars(self, pair_key: str, limit: int = 10000) -> list[SpreadQuoteBar]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT ts, entry_o, entry_h, entry_l, entry_c, exit_o, exit_h, exit_l, exit_c
+                FROM spread_quote_candles
+                WHERE pair_key = ?
+                ORDER BY ts DESC
+                LIMIT ?
+                """,
+                (pair_key, int(limit)),
+            ).fetchall()
+        return [
+            SpreadQuoteBar(
+                time=int(r["ts"]),
+                entry_open=float(r["entry_o"]),
+                entry_high=float(r["entry_h"]),
+                entry_low=float(r["entry_l"]),
+                entry_close=float(r["entry_c"]),
+                exit_open=float(r["exit_o"]),
+                exit_high=float(r["exit_h"]),
+                exit_low=float(r["exit_l"]),
+                exit_close=float(r["exit_c"]),
+            )
+            for r in reversed(rows)
+        ]
+
+    def upsert_spread_quote_bars_batch(
+        self,
+        batches: dict[str, list[SpreadQuoteBar]],
+        retention_days: int = 90,
+        prune: bool = False,
+    ) -> int:
+        rows: list[tuple[str, int, float, float, float, float, float, float, float, float]] = []
+        for pair_key, bars in batches.items():
+            for b in bars:
+                rows.append(
+                    (
+                        pair_key,
+                        int(b.time),
+                        float(b.entry_open),
+                        float(b.entry_high),
+                        float(b.entry_low),
+                        float(b.entry_close),
+                        float(b.exit_open),
+                        float(b.exit_high),
+                        float(b.exit_low),
+                        float(b.exit_close),
+                    )
+                )
+        if not rows:
+            return 0
+
+        cutoff = int(time.time()) - max(1, retention_days) * 86400
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.executemany(
+                """
+                INSERT OR REPLACE INTO spread_quote_candles
+                    (pair_key, ts, entry_o, entry_h, entry_l, entry_c, exit_o, exit_h, exit_l, exit_c)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            if prune and retention_days > 0:
+                for pair_key in batches:
+                    cur.execute(
+                        "DELETE FROM spread_quote_candles WHERE pair_key = ? AND ts < ?",
+                        (pair_key, cutoff),
+                    )
             self._conn.commit()
         return len(rows)

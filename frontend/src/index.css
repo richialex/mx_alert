@@ -519,6 +519,44 @@ body,
   color: var(--pair-title);
 }
 
+.pane-pair-btn {
+  background: transparent;
+  border: none;
+  padding: 1px 5px;
+  margin-left: -5px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.pane-pair-btn:hover {
+  background: var(--hover-bg);
+}
+
+.pane-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  cursor: grab;
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+.pane-drag-handle:hover {
+  opacity: 1;
+  color: var(--text-main);
+}
+
+.chart-pane.pane-dragging {
+  opacity: 0.55;
+}
+
+.chart-pane.pane-drag-over,
+.empty-slot-pane.pane-drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+}
+
 .pane-meta {
   font-size: 11px;
   color: var(--text-muted);
@@ -529,6 +567,23 @@ body,
   font-weight: 600;
   color: var(--price-color);
   font-variant-numeric: tabular-nums;
+}
+
+.pane-ba-prices {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ba-entry {
+  color: #14b8a6;
+}
+
+.ba-exit {
+  color: #ef5350;
 }
 
 .pane-actions {
@@ -1804,6 +1859,37 @@ body,
 
 .context-menu-danger {
   color: var(--red);
+}
+
+.context-source-row {
+  display: flex;
+  gap: 4px;
+  padding: 4px 4px 6px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 3px;
+}
+
+.context-source-btn {
+  flex: 1;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.context-source-btn:hover {
+  background: var(--hover-bg);
+  color: var(--text-main);
+}
+
+.context-source-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
 }
 
 .context-menu-danger:hover {

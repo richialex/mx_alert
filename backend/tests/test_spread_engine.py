@@ -2,8 +2,15 @@ from __future__ import annotations
 
 import math
 import time
-from app.providers.base import Bar
-from app.spread_engine import SpreadConfig, _RollingWindow, align_pair_bars, compute_spread_snapshot
+from app.providers.base import Bar, SpreadQuoteBar
+from app.spread_engine import (
+    SpreadConfig,
+    _RollingWindow,
+    aggregate_spread_quote_bars,
+    align_pair_bars,
+    compute_bid_ask_spread,
+    compute_spread_snapshot,
+)
 
 
 def _make_bars(prices: list[float], start_ts: int = 1_700_000_000, step_sec: int = 60) -> list[Bar]:
@@ -122,3 +129,47 @@ def test_o1_rolling_stats_accuracy_and_speed():
     elapsed = time.perf_counter() - t0
     assert len(snap["candles"]) == 2000
     assert elapsed < 0.25
+
+
+def test_bid_ask_spread_math_aggregation_and_snapshot():
+    cfg_div = SpreadConfig(instrument1="TATN", instrument2="TATNP", multiplier=100.0, spread_type="Divide")
+    entry_d, exit_d, mid_d = compute_bid_ask_spread(cfg_div, bid1=200.0, ask1=202.0, bid2=100.0, ask2=101.0)
+    assert math.isclose(entry_d, (202.0 / 100.0) * 100.0, rel_tol=1e-6)
+    assert math.isclose(exit_d, (200.0 / 101.0) * 100.0, rel_tol=1e-6)
+    assert entry_d > exit_d
+    assert math.isclose(mid_d, (entry_d + exit_d) / 2.0, rel_tol=1e-5)
+
+    cfg_sub = SpreadConfig(instrument1="A", instrument2="B", multiplier=1.0, spread_type="Subtract")
+    entry_s, exit_s, mid_s = compute_bid_ask_spread(cfg_sub, bid1=10.0, ask1=10.5, bid2=9.0, ask2=9.5)
+    assert math.isclose(entry_s, 1.5, rel_tol=1e-6)
+    assert math.isclose(exit_s, 0.5, rel_tol=1e-6)
+    assert math.isclose(mid_s, 1.0, rel_tol=1e-6)
+
+    start_ts = 1_699_945_200
+    qbars = [
+        SpreadQuoteBar(start_ts, 201.0, 202.0, 200.5, 201.5, 198.0, 198.5, 197.5, 198.2),
+        SpreadQuoteBar(start_ts + 60, 201.5, 203.0, 201.0, 202.5, 198.2, 199.0, 198.0, 198.8),
+    ]
+    agg_5m = aggregate_spread_quote_bars(qbars, 300)
+    assert len(agg_5m) == 1
+    assert agg_5m[0].entry_open == 201.0
+    assert agg_5m[0].entry_high == 203.0
+    assert agg_5m[0].entry_low == 200.5
+    assert agg_5m[0].entry_close == 202.5
+    assert agg_5m[0].exit_close == 198.8
+
+    b1 = _make_bars([200.0, 200.0, 200.0], start_ts=start_ts, step_sec=60)
+    b2 = _make_bars([100.0, 100.0, 100.0], start_ts=start_ts, step_sec=60)
+    snap = compute_spread_snapshot(
+        b1,
+        b2,
+        cfg_div,
+        quote_bars=qbars,
+        live_bid_ask={"entry": 202.0, "exit": 198.0, "mid": 200.0},
+    )
+    assert snap["candles"][0].get("isBidAsk") is True
+    assert snap["candles"][0]["close"] == 201.5
+    assert snap["candles"][2].get("isBidAsk") is None  # fallback to Last bar
+    assert len(snap["exitCandles"]) == 2
+    assert snap["exitCandles"][1]["close"] == 198.8
+    assert snap["lastPrice"] == 200.0

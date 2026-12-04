@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
-import { AlertInfo, AlertStyle } from '../types';
+import { AlertInfo, AlertStyle, AlertTriggerSource } from '../types';
 import { saveAlertPreset } from '../toolPresets';
 
 interface Props {
   alert: AlertInfo;
   isLight: boolean;
+  isSpread?: boolean;
   onClose: () => void;
-  onSave: (alertId: string, style: AlertStyle) => void;
+  onSave: (alertId: string, update: { style: AlertStyle; trigger_source?: AlertTriggerSource }) => void;
 }
 
 const ALERT_COLOR_SWATCHES = [
@@ -24,7 +25,7 @@ const ALERT_COLOR_SWATCHES = [
   '#ffffff',
 ];
 
-export const AlertStyleModal: React.FC<Props> = ({ alert, isLight, onClose, onSave }) => {
+export const AlertStyleModal: React.FC<Props> = ({ alert, isLight, isSpread = false, onClose, onSave }) => {
   const defaultColor = isLight ? '#ea580c' : '#f59e0b';
   const defaultLineWidth = isLight ? 2 : 1;
 
@@ -33,6 +34,7 @@ export const AlertStyleModal: React.FC<Props> = ({ alert, isLight, onClose, onSa
   const [lineStyle, setLineStyle] = useState<'solid' | 'dashed' | 'dotted'>(
     alert.style?.lineStyle ?? 'dashed',
   );
+  const [triggerSource, setTriggerSource] = useState<AlertTriggerSource>(alert.triggerSource ?? 'mid');
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -42,7 +44,10 @@ export const AlertStyleModal: React.FC<Props> = ({ alert, isLight, onClose, onSa
       lineStyle,
     };
     saveAlertPreset(cleanStyle);
-    onSave(alert.id, cleanStyle);
+    onSave(alert.id, {
+      style: cleanStyle,
+      ...(isSpread ? { trigger_source: triggerSource } : {}),
+    });
     onClose();
   };
 
@@ -125,6 +130,30 @@ export const AlertStyleModal: React.FC<Props> = ({ alert, isLight, onClose, onSa
               ))}
             </div>
           </div>
+
+          {isSpread && (
+            <div className="settings-section">
+              <div className="section-title">Срабатывание (Bid/Ask)</div>
+              <div className="style-btn-group">
+                {(
+                  [
+                    ['mid', 'Mid (середина)'],
+                    ['entry', 'Вход (Ask)'],
+                    ['exit', 'Выход (Bid)'],
+                  ] as const
+                ).map(([src, label]) => (
+                  <button
+                    key={src}
+                    type="button"
+                    className={`style-opt-btn ${triggerSource === src ? 'active' : ''}`}
+                    onClick={() => setTriggerSource(src)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="modal-footer">
             <button type="button" className="btn btn-secondary" onClick={onClose}>

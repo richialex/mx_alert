@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from .providers.base import Bar
+from .providers.base import Bar, SpreadQuoteBar
 
 MSK = ZoneInfo("Europe/Moscow")
 MSK_OFFSET_SEC = 10800  # Europe/Moscow is permanently UTC+3 (no DST)
@@ -125,6 +125,60 @@ def moscow_bucket_start(ts: int, tf_sec: int) -> int:
         return int(midnight.timestamp())
     sec_of_day = int((dt - midnight).total_seconds())
     return int(midnight.timestamp()) + (sec_of_day // tf_sec) * tf_sec
+
+
+def spread_pair_key(cfg: SpreadConfig) -> str:
+    return f"{cfg.instrument1.strip().upper()}|{cfg.instrument2.strip().upper()}|{cfg.spread_type}|{float(cfg.multiplier):g}"
+
+
+def compute_bid_ask_spread(
+    cfg: SpreadConfig,
+    bid1: float,
+    ask1: float,
+    bid2: float,
+    ask2: float,
+) -> tuple[float, float, float]:
+    """Return (entry, exit, mid) where Entry = ask1/bid2 (or ask1-bid2) and Exit = bid1/ask2 (or bid1-ask2)."""
+    if cfg.spread_type == "Divide":
+        b2 = bid2 if bid2 > 0 else 1e-9
+        a2 = ask2 if ask2 > 0 else 1e-9
+        entry = (ask1 / b2) * cfg.multiplier
+        exit_ = (bid1 / a2) * cfg.multiplier
+    else:
+        entry = (ask1 - bid2) * cfg.multiplier
+        exit_ = (bid1 - ask2) * cfg.multiplier
+    mid = (entry + exit_) / 2.0
+    return round(entry, 5), round(exit_, 5), round(mid, 5)
+
+
+def aggregate_spread_quote_bars(bars_1m: list[SpreadQuoteBar], tf_sec: int) -> list[SpreadQuoteBar]:
+    """Aggregate 1-minute Bid/Ask spread bars into `tf_sec` Moscow-aligned buckets."""
+    if tf_sec <= 60 or not bars_1m:
+        return list(bars_1m)
+    buckets: dict[int, SpreadQuoteBar] = {}
+    for b in bars_1m:
+        t_start = moscow_bucket_start(b.time, tf_sec)
+        existing = buckets.get(t_start)
+        if existing is None:
+            buckets[t_start] = SpreadQuoteBar(
+                time=t_start,
+                entry_open=b.entry_open,
+                entry_high=b.entry_high,
+                entry_low=b.entry_low,
+                entry_close=b.entry_close,
+                exit_open=b.exit_open,
+                exit_high=b.exit_high,
+                exit_low=b.exit_low,
+                exit_close=b.exit_close,
+            )
+        else:
+            existing.entry_high = max(existing.entry_high, b.entry_high)
+            existing.entry_low = min(existing.entry_low, b.entry_low)
+            existing.entry_close = b.entry_close
+            existing.exit_high = max(existing.exit_high, b.exit_high)
+            existing.exit_low = min(existing.exit_low, b.exit_low)
+            existing.exit_close = b.exit_close
+    return [buckets[t] for t in sorted(buckets)]
 
 
 def align_pair_bars(bars1: list[Bar], bars2: list[Bar]) -> list[tuple[int, Bar, Bar]]:
@@ -307,6 +361,11 @@ def compute_single_snapshot(
         "lastBarLow": last_candle["low"] if last_candle else None,
         "lastBarHigh": last_candle["high"] if last_candle else None,
         "transitions": [],
+        "closedTransitions": [],
+        "closedBarTime": None,
+        "closedPrice": None,
+        "exitCandles": [],
+        "bidAsk": None,
         "legs": None,
         "funding": funding or [],
     }
@@ -324,24 +383,42 @@ def compute_spread_snapshot(
     market1: str = "stock",
     market2: str = "stock",
     funding: list[dict[str, Any]] | None = None,
+    quote_bars: list[SpreadQuoteBar] | None = None,
+    live_bid_ask: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Exact 1-to-1 Python port of spread_mtf.md."""
     aligned = align_pair_bars(bars1, bars2)
     if not aligned:
         return {
             "candles": [],
+            "exitCandles": [],
+            "bidAsk": live_bid_ask,
             "bbMain": {"u1": [], "l1": [], "u2": [], "l2": [], "u3": [], "l3": [], "mid": []},
             "htfBasis": {"tf1": [], "tf2": [], "tf3": []},
             "htfCandles": [],
             "bgSignals": [],
             "table": None,
-            "lastPrice": None,
+            "lastPrice": live_bid_ask["mid"] if live_bid_ask else None,
             "lastBarLow": None,
             "lastBarHigh": None,
             "transitions": [],
+            "closedTransitions": [],
+            "closedBarTime": None,
+            "closedPrice": None,
             "legs": None,
             "funding": funding or [],
         }
+
+    qmap: dict[int, SpreadQuoteBar] = {}
+    if quote_bars:
+        agg_q = aggregate_spread_quote_bars(quote_bars, cfg.base_tf_sec)
+        qmap = {qb.time: qb for qb in agg_q}
+        last_aligned_ts, last_b1, last_b2 = aligned[-1]
+        for qb in agg_q:
+            if qb.time > last_aligned_ts:
+                b1_ff = Bar(qb.time, last_b1.close, last_b1.close, last_b1.close, last_b1.close, 0.0)
+                b2_ff = Bar(qb.time, last_b2.close, last_b2.close, last_b2.close, last_b2.close, 0.0)
+                aligned.append((qb.time, b1_ff, b2_ff))
 
     st11 = _TfStatsState(cfg.tf1_sec, cfg.len1)
     st12 = _TfStatsState(cfg.tf1_sec, cfg.len2)
@@ -362,6 +439,7 @@ def compute_spread_snapshot(
     htf_buckets: dict[tuple[int, int], dict[str, Any]] = {}
 
     candles_out: list[dict[str, Any]] = []
+    exit_candles_out: list[dict[str, Any]] = []
     bb_u1: list[dict[str, Any]] = []
     bb_l1: list[dict[str, Any]] = []
     bb_u2: list[dict[str, Any]] = []
@@ -379,6 +457,9 @@ def compute_spread_snapshot(
     prev_all_up = 0
     prev_all_dn = 0
     last_transitions: list[dict[str, Any]] = []
+    closed_transitions: list[dict[str, Any]] = []
+    closed_bar_time: int | None = None
+    closed_price: float | None = None
     last_table: dict[str, Any] | None = None
     last_candle: dict[str, Any] | None = None
 
@@ -407,6 +488,13 @@ def compute_spread_snapshot(
         # Ensure candle OHLC consistency
         s_high = max(s_high, s_open, s_close)
         s_low = min(s_low, s_open, s_close)
+
+        qb = qmap.get(ts)
+        if qb is not None:
+            s_close = round((qb.entry_close + qb.exit_close) / 2.0, 5)
+            s_open = round((qb.entry_open + qb.exit_open) / 2.0, 5)
+            s_high = max(qb.entry_high, qb.exit_high, s_open, s_close)
+            s_low = min(qb.entry_low, qb.exit_low, s_open, s_close)
 
         m11, s11 = st11.step(idx, ts, s_close, prev_close, cfg.show1, cfg.base_tf_sec)
         m12, s12 = st12.step(idx, ts, s_close, prev_close, cfg.show1, cfg.base_tf_sec)
@@ -441,6 +529,10 @@ def compute_spread_snapshot(
                 bar_transitions.append({"direction": "down", "level": lvl})
         if idx == len(aligned) - 1:
             last_transitions = bar_transitions
+        if idx == len(aligned) - 2:
+            closed_transitions = bar_transitions
+            closed_bar_time = ts
+            closed_price = round(s_close, 5)
 
         prev_all_up = all_up
         prev_all_dn = all_dn
@@ -474,13 +566,33 @@ def compute_spread_snapshot(
         m_b, s_b = main_w2.push_and_stats(s_close)
         m_c, s_c = main_w3.push_and_stats(s_close)
 
-        candle_item = {
-            "time": ts,
-            "open": round(s_open, 5),
-            "high": round(s_high, 5),
-            "low": round(s_low, 5),
-            "close": round(s_close, 5),
-        }
+        if qb is not None:
+            candle_item: dict[str, Any] = {
+                "time": ts,
+                "open": round(qb.entry_open, 5),
+                "high": round(max(qb.entry_high, qb.entry_open, qb.entry_close), 5),
+                "low": round(min(qb.entry_low, qb.entry_open, qb.entry_close), 5),
+                "close": round(qb.entry_close, 5),
+                "isBidAsk": True,
+            }
+            exit_candles_out.append(
+                {
+                    "time": ts,
+                    "open": round(qb.exit_open, 5),
+                    "high": round(max(qb.exit_high, qb.exit_open, qb.exit_close), 5),
+                    "low": round(min(qb.exit_low, qb.exit_open, qb.exit_close), 5),
+                    "close": round(qb.exit_close, 5),
+                    "isBidAsk": True,
+                }
+            )
+        else:
+            candle_item = {
+                "time": ts,
+                "open": round(s_open, 5),
+                "high": round(s_high, 5),
+                "low": round(s_low, 5),
+                "close": round(s_close, 5),
+            }
         candles_out.append(candle_item)
         last_candle = candle_item
 
@@ -533,6 +645,7 @@ def compute_spread_snapshot(
     if len(candles_out) > max_output_bars:
         min_ts = candles_out[-max_output_bars]["time"]
         candles_out = candles_out[-max_output_bars:]
+        exit_candles_out = [c for c in exit_candles_out if c["time"] >= min_ts]
         bb_u1 = [p for p in bb_u1 if p["time"] >= min_ts]
         bb_l1 = [p for p in bb_l1 if p["time"] >= min_ts]
         bb_u2 = [p for p in bb_u2 if p["time"] >= min_ts]
@@ -571,6 +684,8 @@ def compute_spread_snapshot(
 
     return {
         "candles": candles_out,
+        "exitCandles": exit_candles_out,
+        "bidAsk": live_bid_ask,
         "bbMain": {
             "u1": bb_u1,
             "l1": bb_l1,
@@ -588,10 +703,13 @@ def compute_spread_snapshot(
         "htfCandles": htf_list,
         "bgSignals": bg_signals,
         "table": last_table,
-        "lastPrice": last_candle["close"] if last_candle else None,
+        "lastPrice": live_bid_ask["mid"] if live_bid_ask else (last_candle["close"] if last_candle else None),
         "lastBarLow": last_candle["low"] if last_candle else None,
         "lastBarHigh": last_candle["high"] if last_candle else None,
         "transitions": last_transitions,
+        "closedTransitions": closed_transitions,
+        "closedBarTime": closed_bar_time,
+        "closedPrice": closed_price,
         "legs": legs_info,
         "funding": funding or [],
     }
@@ -602,6 +720,12 @@ def extract_pane_tick(snapshot: dict[str, Any]) -> dict[str, Any]:
     candles = snapshot.get("candles") or []
     last_candle = candles[-1] if candles else None
     last_ts = last_candle["time"] if last_candle else None
+    exit_candles = snapshot.get("exitCandles") or []
+    last_exit_candle = (
+        exit_candles[-1]
+        if (exit_candles and last_ts is not None and exit_candles[-1]["time"] == last_ts)
+        else None
+    )
 
     bb_main: dict[str, Any] = {}
     for k, pts in (snapshot.get("bbMain") or {}).items():
@@ -625,6 +749,8 @@ def extract_pane_tick(snapshot: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "candle": last_candle,
+        "exitCandle": last_exit_candle,
+        "bidAsk": snapshot.get("bidAsk"),
         "bbMain": bb_main,
         "htfBasis": htf_basis,
         "htfCandles": list(latest_htf.values()),

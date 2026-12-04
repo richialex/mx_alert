@@ -113,6 +113,8 @@ export interface AlertStyle {
   lineStyle?: 'solid' | 'dashed' | 'dotted';
 }
 
+export type AlertTriggerSource = 'mid' | 'entry' | 'exit';
+
 export interface AlertInfo {
   id: string;
   paneId: string;
@@ -121,6 +123,7 @@ export interface AlertInfo {
   active: boolean;
   createdAt: number;
   style?: AlertStyle;
+  triggerSource?: AlertTriggerSource;
 }
 
 export interface DrawingData {
@@ -151,6 +154,13 @@ export interface OhlcPoint {
   high: number;
   low: number;
   close: number;
+  isBidAsk?: boolean;
+}
+
+export interface BidAskLiveInfo {
+  entry: number;
+  exit: number;
+  mid: number;
 }
 
 export interface LinePoint {
@@ -245,6 +255,8 @@ export interface FundingItem {
 
 export interface SpreadSnapshot {
   candles: OhlcPoint[];
+  exitCandles?: OhlcPoint[];
+  bidAsk?: BidAskLiveInfo | null;
   bbMain: {
     u1: LinePoint[];
     l1: LinePoint[];

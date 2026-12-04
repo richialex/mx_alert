@@ -12,7 +12,9 @@ import { isValidLayout, LAYOUT_COUNTS } from './layouts';
 import {
   AlertInfo,
   AlertStyle,
+  AlertTriggerSource,
   BgSignal,
+  BidAskLiveInfo,
   DrawingData,
   DrawingInfo,
   DrawingKind,
@@ -36,6 +38,8 @@ import {
 
 interface PaneTickPayload {
   candle: OhlcPoint | null;
+  exitCandle?: OhlcPoint | null;
+  bidAsk?: BidAskLiveInfo | null;
   bbMain: Record<string, LinePoint>;
   htfBasis: Record<string, LinePoint>;
   htfCandles: HtfCandle[];
@@ -90,6 +94,9 @@ function upsertTimePoint<T extends { time: number }>(arr: T[], pt: T | undefined
 function mergePaneTick(prev: SpreadSnapshot | undefined, tick: PaneTickPayload): SpreadSnapshot | undefined {
   if (!prev || !tick.candle) return prev;
   const candles = upsertTimePoint(prev.candles, tick.candle);
+  const exitCandles = tick.exitCandle
+    ? upsertTimePoint(prev.exitCandles ?? [], tick.exitCandle)
+    : prev.exitCandles;
   const bbMain = {
     u1: upsertTimePoint(prev.bbMain.u1, tick.bbMain.u1),
     l1: upsertTimePoint(prev.bbMain.l1, tick.bbMain.l1),
@@ -118,6 +125,8 @@ function mergePaneTick(prev: SpreadSnapshot | undefined, tick: PaneTickPayload):
   return {
     ...prev,
     candles,
+    exitCandles,
+    bidAsk: tick.bidAsk !== undefined ? tick.bidAsk : prev.bidAsk,
     bbMain,
     htfBasis,
     htfCandles,
@@ -144,7 +153,10 @@ export function App() {
   const [snapshots, setSnapshots] = useState<Record<string, SpreadSnapshot>>({});
   const [layout, setLayout] = useState<LayoutType>('1x1');
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
-  const [editingPane, setEditingPane] = useState<PaneInfo | null>(null);
+  const [editingPane, setEditingPane] = useState<{ pane: PaneInfo; pairOnly: boolean } | null>(null);
+  const [confirmClosePane, setConfirmClosePane] = useState<PaneInfo | null>(null);
+  const [draggingPaneId, setDraggingPaneId] = useState<string | null>(null);
+  const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
   const [addModalTarget, setAddModalTarget] = useState<{ mode: PaneMode; slotIndex: number } | null>(null);
   const [maximizedPaneId, setMaximizedPaneId] = useState<string | null>(null);
   const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
@@ -197,6 +209,10 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || addModalTarget || editingPane) return;
+      if (confirmClosePane) {
+        setConfirmClosePane(null);
+        return;
+      }
       if (activeTool !== 'cursor') {
         setActiveTool('cursor');
         return;
@@ -211,7 +227,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [maximizedPaneId, addModalTarget, editingPane, activeTool, confirmClearOpen]);
+  }, [maximizedPaneId, addModalTarget, editingPane, confirmClosePane, activeTool, confirmClearOpen]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -422,6 +438,21 @@ export function App() {
     });
   };
 
+  const handleReorderPane = async (targetSlot: number) => {
+    const sourceId = draggingPaneId;
+    setDraggingPaneId(null);
+    setDragOverSlot(null);
+    if (!sourceId) return;
+    const sourcePane = panes.find((p) => p.id === sourceId);
+    if (!sourcePane || sourcePane.slotIndex === targetSlot) return;
+    try {
+      const res = await api.reorderPane(sourceId, targetSlot);
+      setPanes(res.panes);
+    } catch {
+      pushToast('Ошибка', 'Не удалось поменять окна местами', 'info');
+    }
+  };
+
   const handleChangeTf = async (paneId: string, baseTfSec: number) => {
     const res = await api.updatePaneConfig(paneId, { base_tf_sec: baseTfSec });
     setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
@@ -443,7 +474,10 @@ export function App() {
     pushToast('Алерт установлен', `Уровень ${res.alert.price.toFixed(4)} сохранён (ПКМ — стиль / удалить, ЛКМ — подвинуть)`, 'info');
   };
 
-  const handleUpdateAlert = async (alertId: string, update: { price?: number; style?: AlertStyle }) => {
+  const handleUpdateAlert = async (
+    alertId: string,
+    update: { price?: number; style?: AlertStyle; trigger_source?: AlertTriggerSource },
+  ) => {
     const res = await api.updateAlert(alertId, update);
     setAlerts((prev) => prev.map((a) => (a.id === res.alert.id ? res.alert : a)));
   };
@@ -524,6 +558,15 @@ export function App() {
       : 'grid-mobile-all'
     : `grid-${layout}`;
 
+  const canDragPanes = slots.length > 1 && !maximizedPane && !useMobileTabs;
+
+  const confirmCloseAlertsCount = confirmClosePane
+    ? alerts.filter((a) => a.paneId === confirmClosePane.id).length
+    : 0;
+  const confirmCloseDrawingsCount = confirmClosePane
+    ? drawings.filter((d) => d.paneId === confirmClosePane.id).length
+    : 0;
+
   if (!authChecked || !health) {
     return <div className="boot-screen">Запуск Spread MTF Terminal...</div>;
   }
@@ -594,6 +637,7 @@ export function App() {
               <SpreadChartPane
                 key={pane.id}
                 pane={pane}
+                slotIndex={slotIndex}
                 snapshot={snapshots[pane.id]}
                 alerts={alerts.filter((a) => a.paneId === pane.id)}
                 drawings={drawings.filter((d) => d.paneId === pane.id)}
@@ -604,11 +648,18 @@ export function App() {
                 isActivePane={activePaneId === pane.id}
                 isMaximized={maximizedPaneId === pane.id}
                 canMaximize={slots.length > 1 || maximizedPaneId === pane.id}
+                canDrag={canDragPanes}
+                isDragging={draggingPaneId === pane.id}
+                isDragOver={dragOverSlot === slotIndex && draggingPaneId !== pane.id}
                 onSelectTool={setActiveTool}
                 onActivatePane={setActivePaneId}
                 onToggleMaximize={(id) => setMaximizedPaneId((prev) => (prev === id ? null : id))}
-                onOpenSettings={setEditingPane}
-                onDeletePane={handleDeletePane}
+                onQuickEditPair={(p) => setEditingPane({ pane: p, pairOnly: true })}
+                onOpenSettings={(p) => setEditingPane({ pane: p, pairOnly: false })}
+                onDeletePane={(paneId) => {
+                  const target = panes.find((p) => p.id === paneId) ?? null;
+                  if (target) setConfirmClosePane(target);
+                }}
                 onChangeTf={handleChangeTf}
                 onCreateAlert={handleCreateAlert}
                 onUpdateAlert={handleUpdateAlert}
@@ -616,9 +667,30 @@ export function App() {
                 onCreateDrawing={handleCreateDrawing}
                 onUpdateDrawing={handleUpdateDrawing}
                 onDeleteDrawing={handleDeleteDrawing}
+                onDragStartPane={(id) => setDraggingPaneId(id)}
+                onDragOverSlot={(idx) => setDragOverSlot(idx)}
+                onDropOnSlot={handleReorderPane}
+                onDragEndPane={() => {
+                  setDraggingPaneId(null);
+                  setDragOverSlot(null);
+                }}
               />
             ) : (
-              <div key={`empty-${slotIndex}`} className="empty-slot-pane">
+              <div
+                key={`empty-${slotIndex}`}
+                className={`empty-slot-pane${canDragPanes && dragOverSlot === slotIndex && draggingPaneId ? ' pane-drag-over' : ''}`}
+                onDragOver={(e) => {
+                  if (!canDragPanes || !draggingPaneId) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  setDragOverSlot(slotIndex);
+                }}
+                onDrop={(e) => {
+                  if (!canDragPanes || !draggingPaneId) return;
+                  e.preventDefault();
+                  handleReorderPane(slotIndex);
+                }}
+              >
                 <div className="empty-slot-badge">Окно #{slotIndex + 1}</div>
                 <div className="empty-slot-actions">
                   <button
@@ -715,6 +787,56 @@ export function App() {
         </div>
       )}
 
+      {confirmClosePane && (
+        <div className="modal-backdrop" onClick={() => setConfirmClosePane(null)}>
+          <div className="modal-card modal-card-sm" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>
+                Закрыть{' '}
+                {confirmClosePane.config.mode === 'single'
+                  ? confirmClosePane.config.instrument1
+                  : `${confirmClosePane.config.instrument1}/${confirmClosePane.config.instrument2}`}
+                ?
+              </h3>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setConfirmClosePane(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p className="confirm-text">
+                {confirmCloseAlertsCount > 0 || confirmCloseDrawingsCount > 0
+                  ? `Вместе с окном будут безвозвратно удалены: алертов — ${confirmCloseAlertsCount}, рисунков — ${confirmCloseDrawingsCount}.`
+                  : 'Окно графика будет закрыто и удалено из текущей сетки.'}
+              </p>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setConfirmClosePane(null)}
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={async () => {
+                    const targetId = confirmClosePane.id;
+                    setConfirmClosePane(null);
+                    await handleDeletePane(targetId);
+                  }}
+                >
+                  Закрыть график
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {addModalTarget && (
         <AddPaneModal
           initialMode={addModalTarget.mode}
@@ -726,7 +848,8 @@ export function App() {
 
       {editingPane && (
         <PaneSettingsModal
-          pane={editingPane}
+          pane={editingPane.pane}
+          pairOnly={editingPane.pairOnly}
           onClose={() => setEditingPane(null)}
           onSave={handleSaveSettings}
         />

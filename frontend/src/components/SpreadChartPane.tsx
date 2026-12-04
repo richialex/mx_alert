@@ -13,6 +13,7 @@ import {
 } from 'lightweight-charts';
 import {
   Bell,
+  GripVertical,
   Maximize2,
   Minimize2,
   Scale,
@@ -22,6 +23,7 @@ import {
 import {
   AlertInfo,
   AlertStyle,
+  AlertTriggerSource,
   DrawingData,
   DrawingInfo,
   DrawingKind,
@@ -49,6 +51,7 @@ import {
 
 interface Props {
   pane: PaneInfo;
+  slotIndex: number;
   snapshot?: SpreadSnapshot;
   alerts: AlertInfo[];
   drawings: DrawingInfo[];
@@ -59,18 +62,29 @@ interface Props {
   isActivePane: boolean;
   isMaximized?: boolean;
   canMaximize?: boolean;
+  canDrag?: boolean;
+  isDragging?: boolean;
+  isDragOver?: boolean;
   onSelectTool: (tool: DrawingTool) => void;
   onActivatePane: (paneId: string) => void;
   onToggleMaximize?: (paneId: string) => void;
+  onQuickEditPair: (pane: PaneInfo) => void;
   onOpenSettings: (pane: PaneInfo) => void;
   onDeletePane: (paneId: string) => void;
   onChangeTf: (paneId: string, baseTfSec: number) => void;
-  onCreateAlert: (paneId: string, price: number, style?: AlertStyle) => void;
-  onUpdateAlert: (alertId: string, update: { price?: number; style?: AlertStyle }) => void;
+  onCreateAlert: (paneId: string, price: number, style?: AlertStyle, triggerSource?: AlertTriggerSource) => void;
+  onUpdateAlert: (
+    alertId: string,
+    update: { price?: number; style?: AlertStyle; trigger_source?: AlertTriggerSource },
+  ) => void;
   onDeleteAlert: (alertId: string) => void;
   onCreateDrawing: (paneId: string, kind: DrawingKind, data: DrawingData) => void;
   onUpdateDrawing: (drawingId: string, data: DrawingData) => void;
   onDeleteDrawing: (drawingId: string) => void;
+  onDragStartPane?: (paneId: string) => void;
+  onDragOverSlot?: (slotIndex: number) => void;
+  onDropOnSlot?: (slotIndex: number) => void;
+  onDragEndPane?: () => void;
 }
 
 interface RulerState {
@@ -203,6 +217,7 @@ function findNearestCandle(candles: OhlcPoint[], targetTs: number): OhlcPoint | 
 
 export const SpreadChartPane: React.FC<Props> = ({
   pane,
+  slotIndex,
   snapshot,
   alerts,
   drawings,
@@ -213,9 +228,13 @@ export const SpreadChartPane: React.FC<Props> = ({
   isActivePane,
   isMaximized = false,
   canMaximize = false,
+  canDrag = false,
+  isDragging = false,
+  isDragOver = false,
   onSelectTool,
   onActivatePane,
   onToggleMaximize,
+  onQuickEditPair,
   onOpenSettings,
   onDeletePane,
   onChangeTf,
@@ -225,10 +244,18 @@ export const SpreadChartPane: React.FC<Props> = ({
   onCreateDrawing,
   onUpdateDrawing,
   onDeleteDrawing,
+  onDragStartPane,
+  onDragOverSlot,
+  onDropOnSlot,
+  onDragEndPane,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const exitSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const entryPriceLineRef = useRef<IPriceLine | null>(null);
+  const exitPriceLineRef = useRef<IPriceLine | null>(null);
+  const lastExitTimeRef = useRef<number | null>(null);
   const bbRefs = useRef<Record<string, ISeriesApi<'Line'>>>({});
   const htfBasisRefs = useRef<Record<string, ISeriesApi<'Line'>>>({});
   const htfPrimitiveRef = useRef<HtfCandlesPrimitive | null>(null);
@@ -414,6 +441,18 @@ export const SpreadChartPane: React.FC<Props> = ({
       priceFormat: { type: 'price', precision: 3, minMove: 0.001 },
     });
 
+    const exitSeries = chart.addCandlestickSeries({
+      upColor: 'rgba(239, 83, 80, 0.82)',
+      downColor: 'rgba(220, 38, 38, 0.82)',
+      borderUpColor: '#ef5350',
+      borderDownColor: '#dc2626',
+      wickUpColor: '#ef5350',
+      wickDownColor: '#dc2626',
+      priceLineVisible: false,
+      lastValueVisible: false,
+      priceFormat: { type: 'price', precision: 3, minMove: 0.001 },
+    });
+
     const bgPrimitive = new SignalBgPrimitive();
     const htfPrimitive = new HtfCandlesPrimitive();
     const drawingsPrimitive = new DrawingsPrimitive();
@@ -449,6 +488,7 @@ export const SpreadChartPane: React.FC<Props> = ({
 
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
+    exitSeriesRef.current = exitSeries;
     bgPrimitiveRef.current = bgPrimitive;
     htfPrimitiveRef.current = htfPrimitive;
     drawingsPrimitiveRef.current = drawingsPrimitive;
@@ -1478,9 +1518,13 @@ export const SpreadChartPane: React.FC<Props> = ({
       el.removeEventListener('touchcancel', handleTouchCancel, true);
       resizeObserver.disconnect();
       priceLinesRef.current.clear();
+      entryPriceLineRef.current = null;
+      exitPriceLineRef.current = null;
+      lastExitTimeRef.current = null;
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
+      exitSeriesRef.current = null;
     };
   }, [pane.id]);
 
@@ -1540,13 +1584,35 @@ export const SpreadChartPane: React.FC<Props> = ({
   useEffect(() => {
     hasFittedRef.current = false;
     lastRenderedRef.current = null;
+    lastExitTimeRef.current = null;
   }, [cfg.mode, cfg.instrument1, cfg.instrument2, cfg.base_tf_sec, cfg.spread_type, cfg.multiplier]);
 
   // Update series data and colors on snapshot/config update (incremental when possible)
   useEffect(() => {
     const series = candleSeriesRef.current;
+    const exitSeries = exitSeriesRef.current;
     const chart = chartRef.current;
     if (!series || !chart || !snapshot) return;
+
+    const toMainCandleData = (c: OhlcPoint): CandlestickData<Time> =>
+      c.isBidAsk
+        ? {
+            time: c.time as Time,
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+            color: c.close >= c.open ? '#14b8a6' : '#0d9488',
+            borderColor: '#14b8a6',
+            wickColor: '#14b8a6',
+          }
+        : {
+            time: c.time as Time,
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+          };
 
     candlesRef.current = snapshot.candles;
     const showSpreadOverlays = cfg.mode !== 'single';
@@ -1578,13 +1644,7 @@ export const SpreadChartPane: React.FC<Props> = ({
       candles.length - prev.count <= 1;
 
     if (canIncremental && lastCandle) {
-      series.update({
-        time: lastCandle.time as Time,
-        open: lastCandle.open,
-        high: lastCandle.high,
-        low: lastCandle.low,
-        close: lastCandle.close,
-      });
+      series.update(toMainCandleData(lastCandle));
 
       if (showSpreadOverlays) {
         const updateLastLine = (line: ISeriesApi<'Line'> | undefined, pts: Array<{ time: number; value: number }>) => {
@@ -1605,13 +1665,7 @@ export const SpreadChartPane: React.FC<Props> = ({
       }
       lastRenderedRef.current = { sig, count: candles.length, lastTime: lastCandle.time };
     } else {
-      const candleData: CandlestickData<Time>[] = candles.map((c) => ({
-        time: c.time as Time,
-        open: c.open,
-        high: c.high,
-        low: c.low,
-        close: c.close,
-      }));
+      const candleData: CandlestickData<Time>[] = candles.map(toMainCandleData);
       series.setData(candleData);
 
       const toLineData = (pts: Array<{ time: number; value: number }>): LineData<Time>[] =>
@@ -1642,6 +1696,76 @@ export const SpreadChartPane: React.FC<Props> = ({
       }
     }
 
+    const exitCandles = showSpreadOverlays ? snapshot.exitCandles ?? [] : [];
+    if (exitSeries) {
+      if (exitCandles.length === 0) {
+        exitSeries.setData([]);
+        lastExitTimeRef.current = null;
+      } else {
+        const lastExit = exitCandles[exitCandles.length - 1];
+        const prevExitTime = lastExitTimeRef.current;
+        if (canIncremental && prevExitTime !== null && lastExit.time >= prevExitTime) {
+          exitSeries.update({
+            time: lastExit.time as Time,
+            open: lastExit.open,
+            high: lastExit.high,
+            low: lastExit.low,
+            close: lastExit.close,
+          });
+        } else {
+          exitSeries.setData(
+            exitCandles.map((c) => ({
+              time: c.time as Time,
+              open: c.open,
+              high: c.high,
+              low: c.low,
+              close: c.close,
+            })),
+          );
+        }
+        lastExitTimeRef.current = lastExit.time;
+      }
+    }
+
+    const ba = showSpreadOverlays ? snapshot.bidAsk ?? null : null;
+    if (ba) {
+      series.applyOptions({ priceLineVisible: false, lastValueVisible: false });
+      if (entryPriceLineRef.current) {
+        entryPriceLineRef.current.applyOptions({ price: ba.entry });
+      } else {
+        entryPriceLineRef.current = series.createPriceLine({
+          price: ba.entry,
+          color: '#14b8a6',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: 'Вход',
+        });
+      }
+      if (exitPriceLineRef.current) {
+        exitPriceLineRef.current.applyOptions({ price: ba.exit });
+      } else {
+        exitPriceLineRef.current = series.createPriceLine({
+          price: ba.exit,
+          color: '#ef5350',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: 'Выход',
+        });
+      }
+    } else {
+      series.applyOptions({ priceLineVisible: true, lastValueVisible: true });
+      if (entryPriceLineRef.current) {
+        series.removePriceLine(entryPriceLineRef.current);
+        entryPriceLineRef.current = null;
+      }
+      if (exitPriceLineRef.current) {
+        series.removePriceLine(exitPriceLineRef.current);
+        exitPriceLineRef.current = null;
+      }
+    }
+
     bgPrimitiveRef.current?.setData(showSpreadOverlays ? snapshot.bgSignals : [], cfg);
     htfPrimitiveRef.current?.setData(showSpreadOverlays ? snapshot.htfCandles : [], cfg);
     drawingsPrimitiveRef.current?.setContext(candles, cfg.base_tf_sec);
@@ -1667,7 +1791,13 @@ export const SpreadChartPane: React.FC<Props> = ({
 
     for (const a of alerts) {
       const existing = priceLinesRef.current.get(a.id);
-      const title = `🔔 ${a.direction === 'above' ? '▲' : '▼'}`;
+      const srcTag =
+        !isSingle && a.triggerSource === 'entry'
+          ? 'Вх '
+          : !isSingle && a.triggerSource === 'exit'
+          ? 'Вых '
+          : '';
+      const title = `🔔 ${srcTag}${a.direction === 'above' ? '▲' : '▼'}`;
       const color = a.style?.color || (isLight ? '#ea580c' : '#f59e0b');
       const lineWidth = (a.style?.lineWidth ?? (isLight ? 2 : 1)) as 1 | 2 | 3 | 4;
       const lineStyle = toChartLineStyle(a.style?.lineStyle ?? 'dashed');
@@ -1753,17 +1883,71 @@ export const SpreadChartPane: React.FC<Props> = ({
   };
 
   return (
-    <div className="chart-pane" onMouseDown={() => onActivatePane(pane.id)}>
-      <div className="pane-header">
+    <div
+      className={`chart-pane${isDragging ? ' pane-dragging' : ''}${isDragOver ? ' pane-drag-over' : ''}`}
+      onMouseDown={() => onActivatePane(pane.id)}
+      onDragOver={(e) => {
+        if (!canDrag) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        onDragOverSlot?.(slotIndex);
+      }}
+      onDrop={(e) => {
+        if (!canDrag) return;
+        e.preventDefault();
+        onDropOnSlot?.(slotIndex);
+      }}
+    >
+      <div
+        className="pane-header"
+        draggable={canDrag}
+        onDragStart={(e) => {
+          if (!canDrag) return;
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('button, input, select')) {
+            e.preventDefault();
+            return;
+          }
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', pane.id);
+          onDragStartPane?.(pane.id);
+        }}
+        onDragEnd={() => onDragEndPane?.()}
+      >
         <div className="pane-title-group">
-          <span className="pane-pair">
+          {canDrag && (
+            <span
+              className="pane-drag-handle"
+              title="Перетащите за шапку, чтобы поменять окна местами"
+            >
+              <GripVertical size={13} />
+            </span>
+          )}
+          <button
+            type="button"
+            className="pane-pair pane-pair-btn"
+            onClick={() => onQuickEditPair(pane)}
+            title={isSingle ? 'Сменить инструмент' : 'Сменить пару / спред'}
+          >
             {isSingle ? cfg.instrument1 : `${cfg.instrument1}/${cfg.instrument2}`}
-          </span>
+          </button>
           <span className="pane-meta">
             {isSingle ? '1 тикер' : `${cfg.spread_type === 'Divide' ? '÷' : '−'} ×${cfg.multiplier}`}
           </span>
-          {snapshot?.lastPrice !== null && snapshot?.lastPrice !== undefined && (
-            <span className="pane-price">{snapshot.lastPrice.toFixed(3)}</span>
+          {!isSingle && snapshot?.bidAsk ? (
+            <span className="pane-ba-prices">
+              <span className="ba-entry" title="Спред входа (Ask1 / Bid2)">
+                Вх {snapshot.bidAsk.entry.toFixed(3)}
+              </span>
+              <span className="ba-exit" title="Спред выхода (Bid1 / Ask2)">
+                Вых {snapshot.bidAsk.exit.toFixed(3)}
+              </span>
+            </span>
+          ) : (
+            snapshot?.lastPrice !== null &&
+            snapshot?.lastPrice !== undefined && (
+              <span className="pane-price">{snapshot.lastPrice.toFixed(3)}</span>
+            )
           )}
         </div>
 
@@ -1810,6 +1994,8 @@ export const SpreadChartPane: React.FC<Props> = ({
                   <div key={a.id} className="alert-popover-row">
                     <span>
                       {a.direction === 'above' ? '▲' : '▼'} {a.price.toFixed(4)}
+                      {!isSingle && a.triggerSource === 'entry' && ' · Вход'}
+                      {!isSingle && a.triggerSource === 'exit' && ' · Выход'}
                     </span>
                     <button
                       type="button"
@@ -2181,6 +2367,32 @@ export const SpreadChartPane: React.FC<Props> = ({
                     </form>
                   ) : (
                     <>
+                      {!isSingle && (
+                        <div className="context-source-row" title="Источник цены для срабатывания">
+                          {(
+                            [
+                              ['mid', 'Mid'],
+                              ['entry', 'Вход'],
+                              ['exit', 'Выход'],
+                            ] as const
+                          ).map(([src, label]) => {
+                            const currentSrc = contextMenu.alert.triggerSource ?? 'mid';
+                            return (
+                              <button
+                                key={src}
+                                type="button"
+                                className={`context-source-btn ${currentSrc === src ? 'active' : ''}`}
+                                onClick={() => {
+                                  onUpdateAlert(contextMenu.alert.id, { trigger_source: src });
+                                  setContextMenu(null);
+                                }}
+                              >
+                                {label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                       <button
                         type="button"
                         className="context-menu-item"
@@ -2302,8 +2514,9 @@ export const SpreadChartPane: React.FC<Props> = ({
         <AlertStyleModal
           alert={stylingAlert}
           isLight={isLight}
+          isSpread={!isSingle}
           onClose={() => setStylingAlert(null)}
-          onSave={(alertId, style) => onUpdateAlert(alertId, { style })}
+          onSave={(alertId, update) => onUpdateAlert(alertId, update)}
         />
       )}
     </div>

@@ -83,11 +83,13 @@ class AlertStyle(BaseModel):
 class CreateAlertRequest(BaseModel):
     price: float
     style: AlertStyle | None = None
+    trigger_source: Literal["mid", "entry", "exit"] | None = None
 
 
 class UpdateAlertRequest(BaseModel):
     price: float | None = None
     style: AlertStyle | None = None
+    trigger_source: Literal["mid", "entry", "exit"] | None = None
 
 
 class CreateDrawingRequest(BaseModel):
@@ -107,6 +109,11 @@ class CreatePaneRequest(BaseModel):
     spread_type: Literal["Divide", "Subtract"] = "Divide"
     base_tf_sec: int = 60
     slot_index: int | None = Field(default=None, ge=0, le=5)
+
+
+class ReorderPaneRequest(BaseModel):
+    pane_id: str
+    target_slot: int = Field(ge=0, le=5)
 
 
 def _serialize_user(u: UserRecord) -> dict[str, Any]:
@@ -136,6 +143,7 @@ def _serialize_alert(a: AlertRecord) -> dict[str, Any]:
         "active": a.active,
         "createdAt": a.created_at,
         "style": a.style,
+        "triggerSource": a.trigger_source,
     }
 
 
@@ -416,6 +424,18 @@ def create_app(
         remaining = db.get_user_panes(user_id)
         return {"ok": ok, "panes": [_serialize_pane(p) for p in remaining]}
 
+    @app.put("/api/panes/reorder")
+    async def reorder_pane(payload: ReorderPaneRequest, request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        try:
+            panes = db.move_or_swap_pane_slot(user_id, payload.pane_id, payload.target_slot)
+        except KeyError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        return {"panes": [_serialize_pane(p) for p in panes]}
+
     @app.put("/api/panes/{pane_id}")
     async def update_pane(pane_id: str, request: Request) -> dict[str, Any]:
         user_id = get_current_user_id(request, settings)
@@ -459,7 +479,8 @@ def create_app(
         if not pane or pane.user_id != user_id:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
 
-        last_price = await hub.get_pane_last_price(pane)
+        trigger_source = payload.trigger_source or "mid"
+        last_price = await hub.get_pane_last_price(pane, trigger_source=trigger_source)
         direction = "above" if (last_price is None or payload.price >= float(last_price)) else "below"
         style_dict = payload.style.model_dump(exclude_none=True) if payload.style else None
         alert = db.create_alert(
@@ -468,6 +489,7 @@ def create_app(
             price=payload.price,
             direction=direction,
             style=style_dict,
+            trigger_source=trigger_source,
         )
         serialized = _serialize_alert(alert)
         await hub.broadcast_user(user_id, {"type": "alert_created", "alert": serialized})
@@ -484,11 +506,12 @@ def create_app(
         pane = db.get_pane(alert.pane_id)
         if not pane:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pane not found")
-        last_price = await hub.get_pane_last_price(pane)
+        next_source = payload.trigger_source or alert.trigger_source
+        last_price = await hub.get_pane_last_price(pane, trigger_source=next_source)
         next_price = payload.price if payload.price is not None else alert.price
         next_style = payload.style.model_dump(exclude_none=True) if payload.style is not None else None
         direction = "above" if (last_price is None or next_price >= float(last_price)) else "below"
-        updated = db.update_alert(alert_id, user_id, next_price, direction, style=next_style)
+        updated = db.update_alert(alert_id, user_id, next_price, direction, style=next_style, trigger_source=next_source)
         if not updated:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found")
         serialized = _serialize_alert(updated)

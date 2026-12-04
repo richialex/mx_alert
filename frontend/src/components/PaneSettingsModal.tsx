@@ -5,6 +5,7 @@ import { TickerAutocomplete } from './TickerAutocomplete';
 
 interface Props {
   pane: PaneInfo;
+  pairOnly?: boolean;
   onClose: () => void;
   onSave: (paneId: string, config: SpreadConfig) => Promise<void>;
 }
@@ -19,7 +20,7 @@ const TF_OPTIONS = [
   { label: '1D', value: 86400 },
 ];
 
-export const PaneSettingsModal: React.FC<Props> = ({ pane, onClose, onSave }) => {
+export const PaneSettingsModal: React.FC<Props> = ({ pane, pairOnly = false, onClose, onSave }) => {
   const [form, setForm] = useState<SpreadConfig>({
     ...pane.config,
     mtf_alert_lvl1: pane.config.mtf_alert_lvl1 ?? true,
@@ -49,10 +50,14 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, onClose, onSave }) =>
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div className={pairOnly ? 'modal-card modal-card-sm' : 'modal-card'} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h3>
-            {form.mode === 'single'
+            {pairOnly
+              ? form.mode === 'single'
+                ? `Смена инструмента — окно #${pane.slotIndex + 1}`
+                : `Смена пары — окно #${pane.slotIndex + 1}`
+              : form.mode === 'single'
               ? `Настройки графика — окно #${pane.slotIndex + 1}`
               : `Настройки Spread MTF — окно #${pane.slotIndex + 1}`}
           </h3>
@@ -117,6 +122,8 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, onClose, onSave }) =>
             </div>
           </div>
 
+          {!pairOnly && (
+            <>
           <div className="settings-section">
             <div className="section-title">2. Полосы Боллинджера (общие для всех ТФ)</div>
             <div className="bb-row">
@@ -235,7 +242,7 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, onClose, onSave }) =>
                   checked={form.mtf_alerts_enabled}
                   onChange={(e) => set('mtf_alerts_enabled', e.target.checked)}
                 />
-                <span>Слать авто-сигналы MTF в Telegram</span>
+                <span>Слать авто-сигналы MTF в Telegram (по закрытию свечи)</span>
               </label>
             </div>
             {form.mtf_alerts_enabled && (
@@ -281,6 +288,8 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, onClose, onSave }) =>
               </label>
             </div>
           </div>
+            </>
+          )}
             </>
           )}
 

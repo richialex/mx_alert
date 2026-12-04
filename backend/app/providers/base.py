@@ -15,7 +15,29 @@ class Bar:
     volume: float = 0.0
 
 
+@dataclass(slots=True)
+class Quote:
+    symbol: str
+    bid: float
+    ask: float
+    ts: float
+
+
+@dataclass(slots=True)
+class SpreadQuoteBar:
+    time: int
+    entry_open: float
+    entry_high: float
+    entry_low: float
+    entry_close: float
+    exit_open: float
+    exit_high: float
+    exit_low: float
+    exit_close: float
+
+
 BarCallback = Callable[[str, int, Bar], Awaitable[None]]
+QuoteCallback = Callable[[Quote], Awaitable[None]]
 
 
 class MarketDataProvider(ABC):
@@ -50,3 +72,11 @@ class MarketDataProvider(ABC):
     @abstractmethod
     async def close(self) -> None:
         """Clean up network connections and background tasks."""
+
+    async def subscribe_quotes(self, symbol: str, callback: QuoteCallback) -> None:
+        """Subscribe to live best bid/ask quotes for `symbol`."""
+        return None
+
+    async def unsubscribe_quotes(self, symbol: str) -> None:
+        """Unsubscribe from live quotes for `symbol`."""
+        return None

@@ -622,34 +622,53 @@ def test_mtf_signal_no_startup_duplicate_or_intrabar_bounce_spam(tmp_path: Path)
         await asyncio.sleep(0.65)
         assert notifier.sent == []
 
-        # Bar 121 returns spread to baseline (all_up == 0 so next bar starts from prev_all_up == 0)
+        # Bar 121 opens -> Bar 120 (which ended at 120.0) closes and confirms its lvl2 signal once
         reset_ts = start_ts + 121 * 60
         await hub._on_bar("TATNP", 60, Bar(time=reset_ts, open=100.0, high=100.0, low=100.0, close=100.0))
         await hub._on_bar("TATN", 60, Bar(time=reset_ts, open=100.0, high=100.0, low=100.0, close=100.0))
         await asyncio.sleep(0.65)
+        assert len(notifier.sent) == 1
+        assert "Ур. 2" in notifier.sent[0][1]
+        notifier.sent.clear()
+
+        # Bar 122 spikes to lvl2 intrabar then reverts to 100.0 before closing -> must NOT fire even after Bar 123 opens
+        bounce_ts = start_ts + 122 * 60
+        await hub._on_bar("TATNP", 60, Bar(time=bounce_ts, open=100.0, high=100.0, low=100.0, close=100.0))
+        await hub._on_bar("TATN", 60, Bar(time=bounce_ts, open=100.0, high=120.0, low=100.0, close=120.0))
+        await asyncio.sleep(0.65)
         assert notifier.sent == []
 
-        # Bar 122 climbs lvl1 -> lvl2 -> lvl1 -> lvl2 on the SAME bar
-        next_ts = start_ts + 122 * 60
+        await hub._on_bar("TATN", 60, Bar(time=bounce_ts, open=100.0, high=120.0, low=100.0, close=100.0))
+        await asyncio.sleep(0.65)
+        assert notifier.sent == []
+
+        # Bar 123 opens and climbs lvl1 -> lvl2 -> lvl1 -> lvl2 while still forming -> 0 alerts while open
+        next_ts = start_ts + 123 * 60
         await hub._on_bar("TATNP", 60, Bar(time=next_ts, open=100.0, high=100.0, low=100.0, close=100.0))
         await hub._on_bar("TATN", 60, Bar(time=next_ts, open=100.0, high=102.5, low=100.0, close=102.5))
         await asyncio.sleep(0.65)
-        count_after_lvl1 = len(notifier.sent)
-        assert count_after_lvl1 == 1
-        assert "Ур. 1" in notifier.sent[0][1]
+        assert notifier.sent == []
 
-        # Escalates to lvl2 on same bar
         await hub._on_bar("TATN", 60, Bar(time=next_ts, open=100.0, high=120.0, low=100.0, close=120.0))
         await asyncio.sleep(0.65)
-        assert len(notifier.sent) == 2
-        assert "Ур. 2" in notifier.sent[1][1]
-
-        # Bounces back to lvl1 then back to lvl2 on the SAME bar -> must NOT spam again
-        await hub._on_bar("TATN", 60, Bar(time=next_ts, open=100.0, high=102.5, low=100.0, close=102.5))
+        await hub._on_bar("TATN", 60, Bar(time=next_ts, open=100.0, high=120.0, low=100.0, close=102.5))
         await asyncio.sleep(0.65)
         await hub._on_bar("TATN", 60, Bar(time=next_ts, open=100.0, high=120.0, low=100.0, close=120.0))
         await asyncio.sleep(0.65)
-        assert len(notifier.sent) == 2
+        assert notifier.sent == []
+
+        # Bar 124 opens (confirming Bar 123 closed at lvl2) -> sends exactly 1 alert for Bar 123
+        confirm_ts = start_ts + 124 * 60
+        await hub._on_bar("TATNP", 60, Bar(time=confirm_ts, open=100.0, high=100.0, low=100.0, close=100.0))
+        await hub._on_bar("TATN", 60, Bar(time=confirm_ts, open=100.0, high=120.0, low=100.0, close=120.0))
+        await asyncio.sleep(0.65)
+        assert len(notifier.sent) == 1
+        assert "Ур. 2" in notifier.sent[0][1]
+
+        # Further ticks on Bar 124 must NOT duplicate the alert for Bar 123
+        await hub._on_bar("TATN", 60, Bar(time=confirm_ts, open=100.0, high=120.0, low=100.0, close=119.5))
+        await asyncio.sleep(0.65)
+        assert len(notifier.sent) == 1
 
         await hub.shutdown()
         db.close()
@@ -867,3 +886,162 @@ def test_perpetual_funding_calculation_and_snapshot(tmp_path: Path):
         )
         assert r_stk.status_code == 200
         assert r_stk.json()["snapshot"]["funding"] == []
+
+
+def test_reorder_pane_swap_and_move_empty_slot(tmp_path: Path):
+    settings = Settings(
+        data_provider="mock",
+        dev_auth_bypass=True,
+        allowed_telegram_ids="",
+        telegram_bot_token="",
+        simulate_live_ticks=False,
+        db_path=str(tmp_path / "reorder.db"),
+        session_secret="test-secret",
+    )
+    provider = MoexIssProvider(simulate_live=False, force_mock=True)
+    app = create_app(settings_override=settings, provider_override=provider)
+
+    with TestClient(app) as client:
+        assert client.post("/api/auth/dev", json={"username": "alex", "telegram_id": 555777}).status_code == 200
+        panes_by_sym: dict[str, str] = {}
+        for idx, sym in enumerate(("TATN", "SBER", "GAZP", "LKOH", "ROSN", "YDEX")):
+            r = client.post("/api/panes", json={"mode": "single", "instrument1": sym, "slot_index": idx})
+            assert r.status_code == 200
+            panes_by_sym[sym] = r.json()["pane"]["id"]
+
+        # Swap slot 5 (YDEX) onto slot 4 (ROSN)
+        r_swap = client.put("/api/panes/reorder", json={"pane_id": panes_by_sym["YDEX"], "target_slot": 4})
+        assert r_swap.status_code == 200
+        slot_map = {p["config"]["instrument1"]: p["slotIndex"] for p in r_swap.json()["panes"]}
+        assert slot_map["YDEX"] == 4
+        assert slot_map["ROSN"] == 5
+
+        # Verify persisted in workspace
+        ws_map = {p["config"]["instrument1"]: p["slotIndex"] for p in client.get("/api/workspace").json()["panes"]}
+        assert ws_map["YDEX"] == 4
+        assert ws_map["ROSN"] == 5
+
+        # Delete slot 5 (ROSN), then move slot 0 (TATN) into empty slot 5
+        assert client.delete(f"/api/panes/{panes_by_sym['ROSN']}").status_code == 200
+        r_move = client.put("/api/panes/reorder", json={"pane_id": panes_by_sym["TATN"], "target_slot": 5})
+        assert r_move.status_code == 200
+        moved_map = {p["config"]["instrument1"]: p["slotIndex"] for p in r_move.json()["panes"]}
+        assert moved_map["TATN"] == 5
+
+        # Invalid target_slot rejected with 422
+        assert client.put("/api/panes/reorder", json={"pane_id": panes_by_sym["TATN"], "target_slot": 6}).status_code == 422
+
+
+def test_bid_ask_quote_recording_and_three_mode_alerts(tmp_path: Path):
+    import asyncio
+    from app.candle_cache import CandleCache
+    from app.db import Database, default_pane_config
+    from app.hub import SpreadHub
+    from app.lot_sizes import InstrumentRegistry
+    from app.providers.base import Bar, MarketDataProvider, Quote
+    from app.spread_engine import SpreadConfig, spread_pair_key
+
+    class QuoteFakeProvider(MarketDataProvider):
+        name = "quote_fake"
+
+        def __init__(self, b1: list[Bar], b2: list[Bar]) -> None:
+            self.b1 = b1
+            self.b2 = b2
+            self.quote_subs: dict[str, object] = {}
+
+        async def get_history(self, symbol: str, tf_sec: int, bars_count: int = 1200, from_ts: int | None = None) -> list[Bar]:
+            return list(self.b1 if symbol == "TATN" else self.b2)[-bars_count:]
+
+        async def subscribe(self, symbol: str, tf_sec: int, callback) -> None:
+            return None
+
+        async def unsubscribe(self, symbol: str, tf_sec: int) -> None:
+            return None
+
+        async def subscribe_quotes(self, symbol: str, callback) -> None:
+            self.quote_subs[symbol] = callback
+
+        async def unsubscribe_quotes(self, symbol: str) -> None:
+            self.quote_subs.pop(symbol, None)
+
+        async def close(self) -> None:
+            return None
+
+    class SpyNotifier:
+        def __init__(self) -> None:
+            self.sent: list[tuple[int | None, str]] = []
+
+        async def send_message(self, chat_id: int | None, text: str) -> bool:
+            self.sent.append((chat_id, text))
+            return True
+
+        async def close(self) -> None:
+            return None
+
+    async def scenario() -> None:
+        start_ts = ((int(time.time()) // 60) - 20) * 60
+        b1 = [Bar(time=start_ts + i * 60, open=200.0, high=200.5, low=199.5, close=200.0) for i in range(10)]
+        b2 = [Bar(time=start_ts + i * 60, open=100.0, high=100.2, low=99.8, close=100.0) for i in range(10)]
+
+        provider = QuoteFakeProvider(b1, b2)
+        notifier = SpyNotifier()
+        cache = CandleCache(tmp_path / "quotes_cache.db")
+        db = Database(tmp_path / "quotes_alerts.db")
+        user = db.upsert_telegram_user(777999, "alex", "Alex")
+        cfg = default_pane_config(instrument1="TATN", instrument2="TATNP", multiplier=100.0, spread_type="Divide")
+        pane = db.create_pane(user.id, cfg)
+
+        hub = SpreadHub(
+            db=db,
+            provider=provider,
+            notifier=notifier,  # type: ignore[arg-type]
+            candle_cache=cache,
+            lot_registry=InstrumentRegistry(enable_network=False),
+        )
+        await hub.sync_pane_subscriptions(pane)
+        assert "TATN" in provider.quote_subs and "TATNP" in provider.quote_subs
+
+        # Initial quotes: TATN bid=200, ask=202; TATNP bid=100, ask=101
+        # entry = 202/100*100 = 202.0, exit = 200/101*100 ≈ 198.0198, mid ≈ 200.0099
+        q_ts = float(start_ts + 10 * 60 + 5)
+        await hub._on_quote(Quote(symbol="TATN", bid=200.0, ask=202.0, ts=q_ts))
+        await hub._on_quote(Quote(symbol="TATNP", bid=100.0, ask=101.0, ts=q_ts))
+
+        # Create 3 alerts above current levels:
+        # 1) entry alert at 203.0 (triggers only when entry >= 203.0)
+        # 2) mid alert at 201.0 (triggers when mid >= 201.0)
+        # 3) exit alert at 197.0 below (triggers only when exit <= 197.0)
+        a_entry = db.create_alert(user.id, pane.id, price=203.0, direction="above", trigger_source="entry")
+        a_mid = db.create_alert(user.id, pane.id, price=201.0, direction="above", trigger_source="mid")
+        a_exit = db.create_alert(user.id, pane.id, price=197.0, direction="below", trigger_source="exit")
+        assert a_entry.trigger_source == "entry"
+        assert a_mid.trigger_source == "mid"
+        assert a_exit.trigger_source == "exit"
+
+        # Raise ask1 to 203.0 -> entry=203.0, exit=198.0198, mid=200.5099 -> ONLY a_entry fires!
+        await hub._on_quote(Quote(symbol="TATN", bid=200.0, ask=203.0, ts=q_ts + 2))
+        assert len(notifier.sent) == 1
+        assert "(Вход)" in notifier.sent[0][1]
+
+        # Raise bid1 to 201.5, ask1 to 203.5 -> entry=203.5, exit=199.505, mid=201.5025 -> a_mid fires!
+        await hub._on_quote(Quote(symbol="TATN", bid=201.5, ask=203.5, ts=q_ts + 4))
+        assert len(notifier.sent) == 2
+
+        # Drop bid1 to 198.0 -> exit=198/101*100=196.0396 -> a_exit fires!
+        await hub._on_quote(Quote(symbol="TATN", bid=198.0, ask=200.0, ts=q_ts + 6))
+        assert len(notifier.sent) == 3
+        assert "(Выход)" in notifier.sent[2][1]
+
+        # Flush dirty quote bars to SQLite cache and verify persistence
+        await hub._flush_dirty_bars_to_cache()
+        pk = spread_pair_key(SpreadConfig.from_dict(cfg))
+        cached_qbars = cache.get_spread_quote_bars(pk)
+        assert len(cached_qbars) == 1
+        assert cached_qbars[0].entry_high == 203.5
+        assert cached_qbars[0].exit_low <= 196.04
+
+        await hub.shutdown()
+        cache.close()
+        db.close()
+
+    asyncio.run(scenario())
