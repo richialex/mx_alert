@@ -266,6 +266,7 @@ export interface FundingItem {
 }
 
 export interface SpreadSnapshot {
+  _syncSeq?: number;
   candles: OhlcPoint[];
   exitCandles?: OhlcPoint[];
   bidAsk?: BidAskLiveInfo | null;

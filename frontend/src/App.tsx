@@ -188,6 +188,11 @@ export function App() {
   const inFlightPanesRef = useRef<Set<string>>(new Set());
   const pendingTicksRef = useRef<Map<string, PaneTickPayload>>(new Map());
   const tickRafRef = useRef<number | null>(null);
+  const visiblePaneIdsRef = useRef<string[]>([]);
+  const syncSeqRef = useRef(0);
+  const hiddenSinceRef = useRef<number | null>(null);
+  const needsResyncOnVisibleRef = useRef(false);
+  const resyncInFlightRef = useRef(false);
 
   useEffect(() => {
     const mq = window.matchMedia('(max-width: 768px)');
@@ -301,6 +306,61 @@ export function App() {
     [panes, layout],
   );
 
+  useEffect(() => {
+    visiblePaneIdsRef.current = slots
+      .map((s) => s.pane?.id)
+      .filter((id): id is string => Boolean(id));
+  }, [slots]);
+
+  const resyncVisiblePanes = useCallback(async () => {
+    if (!user || resyncInFlightRef.current) return;
+    resyncInFlightRef.current = true;
+    try {
+      pendingTicksRef.current.clear();
+      if (tickRafRef.current !== null) {
+        window.cancelAnimationFrame(tickRafRef.current);
+        tickRafRef.current = null;
+      }
+
+      const [ws] = await Promise.all([
+        api.getWorkspace(),
+        api.getHealth().then(setHealth).catch(() => {}),
+      ]);
+      setPanes(ws.panes);
+      setAlerts(ws.alerts);
+      setDrawings(ws.drawings ?? []);
+
+      const visibleIds = visiblePaneIdsRef.current;
+      const paneIdsToFetch = visibleIds.length > 0 ? visibleIds : ws.panes.slice(0, 1).map((p) => p.id);
+      const seq = ++syncSeqRef.current;
+
+      const results = await Promise.all(
+        paneIdsToFetch.map(async (pid) => {
+          try {
+            const res = await api.getPaneSnapshot(pid);
+            return [pid, { ...res.snapshot, _syncSeq: seq }] as const;
+          } catch {
+            return null;
+          }
+        }),
+      );
+
+      setSnapshots((prev) => {
+        const next = { ...prev };
+        for (const item of results) {
+          if (item) {
+            next[item[0]] = item[1];
+          }
+        }
+        return next;
+      });
+    } catch {
+      // ignore transient network errors; next reconnect/visibility will retry
+    } finally {
+      resyncInFlightRef.current = false;
+    }
+  }, [user]);
+
   // Fetch snapshots for newly exposed panes when switching layout up to 6
   useEffect(() => {
     if (!user || panes.length === 0) return;
@@ -322,6 +382,7 @@ export function App() {
   useEffect(() => {
     if (!user) return;
     let closed = false;
+    let hasConnectedOnce = false;
     let reconnectTimer: number | undefined;
     let pingTimer: number | undefined;
 
@@ -331,9 +392,18 @@ export function App() {
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (pingTimer) window.clearInterval(pingTimer);
         pingTimer = window.setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) ws.send('ping');
         }, 20000);
+        if (hasConnectedOnce) {
+          if (document.hidden) {
+            needsResyncOnVisibleRef.current = true;
+          } else {
+            void resyncVisiblePanes();
+          }
+        }
+        hasConnectedOnce = true;
       };
 
       ws.onmessage = (ev) => {
@@ -343,6 +413,10 @@ export function App() {
           if (msg.type === 'pane_update') {
             setSnapshots((prev) => ({ ...prev, [msg.paneId]: msg.snapshot }));
           } else if (msg.type === 'pane_tick') {
+            if (document.hidden) {
+              needsResyncOnVisibleRef.current = true;
+              return;
+            }
             pendingTicksRef.current.set(msg.paneId, msg.tick);
             if (tickRafRef.current === null) {
               tickRafRef.current = window.requestAnimationFrame(() => {
@@ -392,9 +466,47 @@ export function App() {
       };
     };
 
+    const ensureConnected = () => {
+      if (closed) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (reconnectTimer) {
+          window.clearTimeout(reconnectTimer);
+          reconnectTimer = undefined;
+        }
+        connect();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        hiddenSinceRef.current = Date.now();
+        return;
+      }
+      const hiddenMs = hiddenSinceRef.current !== null ? Date.now() - hiddenSinceRef.current : 0;
+      hiddenSinceRef.current = null;
+      ensureConnected();
+      if (needsResyncOnVisibleRef.current || hiddenMs >= 3000) {
+        needsResyncOnVisibleRef.current = false;
+        void resyncVisiblePanes();
+      }
+    };
+
+    const onOnline = () => {
+      ensureConnected();
+      if (!document.hidden) {
+        needsResyncOnVisibleRef.current = false;
+        void resyncVisiblePanes();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('online', onOnline);
     connect();
     return () => {
       closed = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('online', onOnline);
       if (pingTimer) window.clearInterval(pingTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (tickRafRef.current !== null) {
@@ -404,7 +516,7 @@ export function App() {
       pendingTicksRef.current.clear();
       wsRef.current?.close();
     };
-  }, [user, pushToast]);
+  }, [user, pushToast, resyncVisiblePanes]);
 
   const handleLoggedIn = async (loggedUser: UserInfo) => {
     setUser(loggedUser);
