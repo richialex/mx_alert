@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
+import json
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,7 +23,7 @@ from .auth import (
 )
 from .candle_cache import CandleCache
 from .config import ROOT_DIR, Settings, get_settings
-from .db import AlertRecord, Database, DrawingRecord, PaneRecord, UserRecord, default_pane_config
+from .db import AlertRecord, Database, DrawingRecord, PaneRecord, TabRecord, UserRecord, default_pane_config
 from .hub import SpreadHub
 from .lot_sizes import InstrumentRegistry
 from .providers.alor import AlorProvider
@@ -72,6 +74,23 @@ class LayoutUpdateRequest(BaseModel):
     layout: str = Field(
         pattern="^(1x1|2x1|1x2|3x1|1x3|3-left|3-top|2x2|4x1|1x4|4-left|5-3top2bot|3x2|2x3)$"
     )
+    tab_id: str | None = None
+
+
+class CreateTabRequest(BaseModel):
+    name: str | None = None
+    layout: str = Field(
+        default="1x1",
+        pattern="^(1x1|2x1|1x2|3x1|1x3|3-left|3-top|2x2|4x1|1x4|4-left|5-3top2bot|3x2|2x3)$",
+    )
+
+
+class UpdateTabRequest(BaseModel):
+    name: str | None = None
+    layout: str | None = Field(
+        default=None,
+        pattern="^(1x1|2x1|1x2|3x1|1x3|3-left|3-top|2x2|4x1|1x4|4-left|5-3top2bot|3x2|2x3)$",
+    )
 
 
 class AlertStyle(BaseModel):
@@ -109,6 +128,7 @@ class CreatePaneRequest(BaseModel):
     spread_type: Literal["Divide", "Subtract"] = "Divide"
     base_tf_sec: int = 60
     slot_index: int | None = Field(default=None, ge=0, le=5)
+    tab_id: str | None = None
 
 
 class ReorderPaneRequest(BaseModel):
@@ -126,9 +146,19 @@ def _serialize_user(u: UserRecord) -> dict[str, Any]:
     }
 
 
+def _serialize_tab(t: TabRecord) -> dict[str, Any]:
+    return {
+        "id": t.id,
+        "tabIndex": t.tab_index,
+        "name": t.name,
+        "layout": t.layout,
+    }
+
+
 def _serialize_pane(p: PaneRecord) -> dict[str, Any]:
     return {
         "id": p.id,
+        "tabId": p.tab_id,
         "slotIndex": p.slot_index,
         "config": p.config,
     }
@@ -157,11 +187,22 @@ def _serialize_drawing(d: DrawingRecord) -> dict[str, Any]:
     }
 
 
+def _get_build_version(dist_dir: Path) -> str:
+    index_html = dist_dir / "index.html"
+    if not index_html.exists():
+        return "dev"
+    try:
+        return hashlib.sha256(index_html.read_bytes()).hexdigest()[:12]
+    except OSError:
+        return "dev"
+
+
 def create_app(
     settings_override: Settings | None = None,
     provider_override: MarketDataProvider | None = None,
 ) -> FastAPI:
     settings = settings_override or get_settings()
+    dist_dir = ROOT_DIR / "frontend" / "dist"
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -235,6 +276,7 @@ def create_app(
             "telegramBotUsername": settings.telegram_bot_username.strip(),
             "passwordAuthEnabled": bool(settings.static_users_map),
             "devAuthBypass": settings.allow_dev_auth,
+            "buildVersion": _get_build_version(dist_dir),
         }
         token = request.cookies.get(SESSION_COOKIE_NAME)
         user_id = verify_session_token(token, settings.session_secret)
@@ -361,11 +403,13 @@ def create_app(
         user = db.get_user(user_id)
         if not user:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+        tabs = db.get_user_tabs(user_id)
         panes = db.get_user_panes(user_id)
         alerts = db.get_user_active_alerts(user_id)
         drawings = db.get_user_drawings(user_id)
         return {
             "user": _serialize_user(user),
+            "tabs": [_serialize_tab(t) for t in tabs],
             "panes": [_serialize_pane(p) for p in panes],
             "alerts": [_serialize_alert(a) for a in alerts],
             "drawings": [_serialize_drawing(d) for d in drawings],
@@ -375,8 +419,46 @@ def create_app(
     async def update_layout(payload: LayoutUpdateRequest, request: Request) -> dict[str, str]:
         user_id = get_current_user_id(request, settings)
         db: Database = request.app.state.db
-        db.update_user_layout(user_id, payload.layout)
+        db.update_user_layout(user_id, payload.layout, tab_id=payload.tab_id)
         return {"layout": payload.layout}
+
+    @app.post("/api/tabs")
+    async def create_tab(payload: CreateTabRequest, request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        try:
+            tab = db.create_tab(user_id, name=payload.name, layout=payload.layout)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        return {"tab": _serialize_tab(tab)}
+
+    @app.put("/api/tabs/{tab_id}")
+    async def update_tab(tab_id: str, payload: UpdateTabRequest, request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        tab = db.update_tab(tab_id, user_id, name=payload.name, layout=payload.layout)
+        if not tab:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tab not found")
+        return {"tab": _serialize_tab(tab)}
+
+    @app.delete("/api/tabs/{tab_id}")
+    async def delete_tab(tab_id: str, request: Request) -> dict[str, Any]:
+        user_id = get_current_user_id(request, settings)
+        db: Database = request.app.state.db
+        hub: SpreadHub = request.app.state.hub
+        try:
+            ok, deleted_pane_ids = db.delete_tab(tab_id, user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        if not ok:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tab not found")
+        for pid in deleted_pane_ids:
+            await hub.remove_pane(pid)
+        return {
+            "ok": True,
+            "tabs": [_serialize_tab(t) for t in db.get_user_tabs(user_id)],
+            "panes": [_serialize_pane(p) for p in db.get_user_panes(user_id)],
+        }
 
     @app.get("/api/panes/{pane_id}/snapshot")
     async def get_pane_snapshot(pane_id: str, request: Request) -> dict[str, Any]:
@@ -419,7 +501,7 @@ def create_app(
         cfg_dict["base_tf_sec"] = payload.base_tf_sec
         cfg = SpreadConfig.from_dict(cfg_dict)
         try:
-            pane = db.create_pane(user_id, cfg.to_dict(), slot_index=payload.slot_index)
+            pane = db.create_pane(user_id, cfg.to_dict(), slot_index=payload.slot_index, tab_id=payload.tab_id)
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
         snapshot = await hub.sync_pane_subscriptions(pane)
@@ -610,13 +692,19 @@ def create_app(
                 msg = await websocket.receive_text()
                 if msg == "ping":
                     await websocket.send_text("pong")
+                elif msg.startswith("{"):
+                    try:
+                        data = json.loads(msg)
+                        if data.get("type") == "active_panes" and isinstance(data.get("paneIds"), list):
+                            hub.set_ws_active_panes(websocket, [str(x) for x in data["paneIds"]])
+                    except Exception:
+                        pass
         except WebSocketDisconnect:
             pass
         finally:
             hub.unregister_ws(user_id, websocket)
 
     # Serve compiled frontend in production
-    dist_dir = ROOT_DIR / "frontend" / "dist"
     if dist_dir.exists():
         assets_dir = dist_dir / "assets"
         if assets_dir.exists():
@@ -629,8 +717,24 @@ def create_app(
             dist_root = dist_dir.resolve()
             target = (dist_dir / full_path).resolve()
             if full_path and target.is_relative_to(dist_root) and target.exists() and target.is_file():
+                if target.name == "index.html":
+                    return FileResponse(
+                        str(target),
+                        headers={
+                            "Cache-Control": "no-cache, no-store, must-revalidate",
+                            "Pragma": "no-cache",
+                            "Expires": "0",
+                        },
+                    )
                 return FileResponse(str(target))
-            return FileResponse(str(dist_dir / "index.html"))
+            return FileResponse(
+                str(dist_dir / "index.html"),
+                headers={
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                    "Pragma": "no-cache",
+                    "Expires": "0",
+                },
+            )
 
     return app
 

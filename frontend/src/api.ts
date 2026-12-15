@@ -12,6 +12,7 @@ import {
   PaneMode,
   SpreadConfig,
   SpreadSnapshot,
+  TabInfo,
   UserInfo,
   WorkspaceResponse,
 } from './types';
@@ -67,10 +68,24 @@ export const api = {
       method: 'POST',
     }),
   getWorkspace: () => request<WorkspaceResponse>('/api/workspace'),
-  updateLayout: (layout: LayoutType) =>
+  updateLayout: (layout: LayoutType, tabId?: string | null) =>
     request<{ layout: LayoutType }>('/api/workspace/layout', {
       method: 'PUT',
-      body: JSON.stringify({ layout }),
+      body: JSON.stringify({ layout, ...(tabId ? { tab_id: tabId } : {}) }),
+    }),
+  createTab: (name?: string, layout?: LayoutType) =>
+    request<{ tab: TabInfo }>('/api/tabs', {
+      method: 'POST',
+      body: JSON.stringify({ ...(name ? { name } : {}), ...(layout ? { layout } : {}) }),
+    }),
+  updateTab: (tabId: string, payload: { name?: string; layout?: LayoutType }) =>
+    request<{ tab: TabInfo }>(`/api/tabs/${tabId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteTab: (tabId: string) =>
+    request<{ ok: boolean; tabs: TabInfo[]; panes: PaneInfo[] }>(`/api/tabs/${tabId}`, {
+      method: 'DELETE',
     }),
   getPaneSnapshot: (paneId: string) =>
     request<{ pane: PaneInfo; snapshot: SpreadSnapshot }>(`/api/panes/${paneId}/snapshot`),
@@ -86,6 +101,7 @@ export const api = {
     spread_type?: 'Divide' | 'Subtract';
     base_tf_sec?: number;
     slot_index?: number;
+    tab_id?: string | null;
   }) =>
     request<{ pane: PaneInfo; snapshot: SpreadSnapshot }>('/api/panes', {
       method: 'POST',

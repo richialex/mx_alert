@@ -81,6 +81,7 @@ class SpreadHub:
         self._last_mtf_closed_bar: dict[str, int] = {}
         self._sent_funding_alerts: dict[tuple[str, str], str] = {}
         self._ws_clients: dict[str, set[WebSocket]] = defaultdict(set)
+        self._ws_active_panes: dict[WebSocket, set[str]] = {}
         self._dirty_panes: set[str] = set()
         self._latest_quotes: dict[str, Quote] = {}
         self._quote_sym_panes: dict[str, set[str]] = defaultdict(set)
@@ -240,19 +241,39 @@ class SpreadHub:
         self._ws_clients[user_id].add(ws)
 
     def unregister_ws(self, user_id: str, ws: WebSocket) -> None:
+        self._ws_active_panes.pop(ws, None)
         clients = self._ws_clients.get(user_id)
         if clients:
             clients.discard(ws)
+
+    def set_ws_active_panes(self, ws: WebSocket, pane_ids: list[str]) -> None:
+        self._ws_active_panes[ws] = set(pane_ids)
+
+    def _is_pane_watched_by_user(self, user_id: str, pane_id: str) -> bool:
+        clients = self._ws_clients.get(user_id)
+        if not clients:
+            return False
+        for ws in clients:
+            active = self._ws_active_panes.get(ws)
+            if active is None or pane_id in active:
+                return True
+        return False
 
     async def broadcast_user(self, user_id: str, message: dict[str, Any]) -> None:
         clients = list(self._ws_clients.get(user_id, set()))
         if not clients:
             return
+        is_pane_tick = message.get("type") == "pane_tick"
+        target_pane_id = message.get("paneId") if is_pane_tick else None
         dead: list[WebSocket] = []
         for ws in clients:
             if ws.client_state != WebSocketState.CONNECTED:
                 dead.append(ws)
                 continue
+            if is_pane_tick and target_pane_id is not None:
+                active = self._ws_active_panes.get(ws)
+                if active is not None and target_pane_id not in active:
+                    continue
             try:
                 await asyncio.wait_for(ws.send_json(message), timeout=2.0)
             except Exception:
@@ -909,13 +930,14 @@ class SpreadHub:
                         continue
                     cfg = SpreadConfig.from_dict(pane.config)
                     has_ws = bool(self._ws_clients.get(pane.user_id))
-                    if not has_ws and not cfg.has_any_mtf_alert_enabled:
-                        # No UI viewer and MTF alerts disabled — recompute only on demand
+                    is_watched = self._is_pane_watched_by_user(pane.user_id, pid)
+                    if not is_watched and not cfg.has_any_mtf_alert_enabled:
+                        # No UI viewer watching this tab/pane and MTF alerts disabled — recompute only on demand
                         self._snapshots.pop(pid, None)
                         continue
 
                     snapshot = self._recompute_pane_locked(pane)
-                    if has_ws:
+                    if is_watched:
                         events_to_emit.append(
                             (
                                 pane.user_id,

@@ -61,6 +61,7 @@ interface Props {
   magnetEnabled: boolean;
   drawingsLocked: boolean;
   isActivePane: boolean;
+  hidden?: boolean;
   isMaximized?: boolean;
   canMaximize?: boolean;
   canDrag?: boolean;
@@ -230,6 +231,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   magnetEnabled,
   drawingsLocked,
   isActivePane,
+  hidden = false,
   isMaximized = false,
   canMaximize = false,
   canDrag = false,
@@ -279,6 +281,9 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   const lastBidAskPricesRef = useRef<{ entry: number; exit: number } | null>(null);
   const lastExitWasEmptyRef = useRef<boolean>(true);
   const lastDrawingsCtxRef = useRef<{ count: number; lastTime: number; tf: number } | null>(null);
+  const lastSessionCtxRef = useRef<string | null>(null);
+  const lastBgSigRef = useRef<string | null>(null);
+  const lastHtfSigRef = useRef<string | null>(null);
   const loadingMoreRef = useRef<boolean>(false);
   const hasMoreHistoryRef = useRef<boolean>(true);
   const onLoadMoreHistoryRef = useRef(onLoadMoreHistory);
@@ -594,8 +599,18 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
       return { x, y, price: roundedPrice, time: rawTime };
     };
 
+    const isInsidePlotArea = (clientX: number, clientY: number): boolean => {
+      const rect = el.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      const priceScaleW = chart.priceScale('right').width();
+      const timeScaleH = chart.timeScale().height();
+      return x >= 0 && x < rect.width - priceScaleW && y >= 0 && y < rect.height - timeScaleH;
+    };
+
     const handleDblClick = (e: MouseEvent) => {
       if (activeToolRef.current !== 'cursor') return;
+      if (!isInsidePlotArea(e.clientX, e.clientY)) return;
       // Double-click alerts intentionally DO NOT use magnet
       const coords = getChartCoords(e.clientX, e.clientY, false);
       if (!coords) return;
@@ -606,6 +621,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
       if (e.button !== 0) return;
       const tool = activeToolRef.current;
       if (tool === 'cursor') return;
+      if (!isInsidePlotArea(e.clientX, e.clientY)) return;
 
       if (tool === 'alert') {
         const coords = getChartCoords(e.clientX, e.clientY, false);
@@ -761,19 +777,24 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
       }
 
       // Hover cursor affordance for alerts & drawings
+      if (!isInsidePlotArea(e.clientX, e.clientY)) {
+        setPriceRangeHoverTarget(null);
+        setHoverCursor('default');
+        return;
+      }
       const rect = el.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
-      for (const a of alertsRef.current) {
-        const lineY = candleSeries.priceToCoordinate(a.price);
-        if (lineY !== null && Math.abs(lineY - y) <= 8) {
-          setPriceRangeHoverTarget(null);
-          setHoverCursor('ns-resize');
-          return;
-        }
-      }
       if (!drawingsLockedRef.current) {
-        const hit = drawingsPrimitiveRef.current?.hitTestDetailed(x, y, 10);
+        for (const a of alertsRef.current) {
+          const lineY = candleSeries.priceToCoordinate(a.price);
+          if (lineY !== null && Math.abs(lineY - y) <= 6) {
+            setPriceRangeHoverTarget(null);
+            setHoverCursor('ns-resize');
+            return;
+          }
+        }
+        const hit = drawingsPrimitiveRef.current?.hitTestDetailed(x, y, 7);
         if (hit) {
           setPriceRangeHoverTarget(hit.kind === 'price_range' ? hit.id : null);
           setHoverCursor(hit.kind === 'hline' ? 'ns-resize' : 'move');
@@ -854,13 +875,19 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
 
       // Left Mouse Button drag for alerts & drawings in cursor mode
       if (e.button === 0 && activeToolRef.current === 'cursor') {
+        if (!isInsidePlotArea(e.clientX, e.clientY)) return;
         const rect = el.getBoundingClientRect();
         const startX = e.clientX - rect.left;
         const startY = e.clientY - rect.top;
 
-        // 1. Check horizontal alerts first (within 8px vertically, NO magnet)
+        if (drawingsLockedRef.current) {
+          drawingsPrimitiveRef.current?.setSelectedDrawingId(null);
+          return;
+        }
+
+        // 1. Check horizontal alerts first (within 6px vertically, NO magnet)
         let hitAlert: AlertInfo | null = null;
-        let bestAlertDist = 8;
+        let bestAlertDist = 6;
         for (const a of alertsRef.current) {
           const lineY = series.priceToCoordinate(a.price);
           if (lineY === null) continue;
@@ -908,7 +935,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
 
         // 2. Check drawings (only when drawings are unlocked; with magnet if enabled)
         if (!drawingsLockedRef.current) {
-          const hit = drawingsPrimitiveRef.current?.hitTestDetailed(startX, startY, 10);
+          const hit = drawingsPrimitiveRef.current?.hitTestDetailed(startX, startY, 7);
           if (!hit) {
             drawingsPrimitiveRef.current?.setSelectedDrawingId(null);
           } else if (hit.kind !== 'price_range') {
@@ -1256,11 +1283,12 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
 
       // Cursor mode: check alert or drawing hit first (16px forgiving touch target)
       // Touch drag arms only after holding 260ms so accidental taps/swipes pan naturally.
+      if (!isInsidePlotArea(touch.clientX, touch.clientY)) return;
       const rect = el.getBoundingClientRect();
       const startX = touch.clientX - rect.left;
       const startY = touch.clientY - rect.top;
 
-      const hitAlert = findAlertHit(startY, 16);
+      const hitAlert = !drawingsLockedRef.current ? findAlertHit(startY, 16) : null;
       if (hitAlert) {
         drawingsPrimitiveRef.current?.setSelectedDrawingId(null);
         const session: Extract<NonNullable<typeof activeTouchSession>, { kind: 'alert_drag' }> = {
@@ -1516,9 +1544,11 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
           Math.hypot(touch.clientX - lastEmptyTap.x, touch.clientY - lastEmptyTap.y) < 28
         ) {
           lastEmptyTap = null;
-          const coords = getChartCoords(touch.clientX, touch.clientY, false);
-          if (coords) {
-            cbRef.current.onCreateAlert(pane.id, coords.price, getAlertPreset());
+          if (isInsidePlotArea(touch.clientX, touch.clientY)) {
+            const coords = getChartCoords(touch.clientX, touch.clientY, false);
+            if (coords) {
+              cbRef.current.onCreateAlert(pane.id, coords.price, getAlertPreset());
+            }
           }
         } else {
           lastEmptyTap = { time: now, x: touch.clientX, y: touch.clientY };
@@ -1890,11 +1920,32 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
       }
     }
 
-    bgPrimitiveRef.current?.setData(showSpreadOverlays ? snapshot.bgSignals : [], cfg);
-    sessionPrimitiveRef.current?.setContext(candles, cfg.base_tf_sec, snapshot.funding ?? []);
-    htfPrimitiveRef.current?.setData(showSpreadOverlays ? snapshot.htfCandles : [], cfg);
-    const dCtx = lastDrawingsCtxRef.current;
     const lastTs = lastCandle ? lastCandle.time : 0;
+    const bgSignalsList = showSpreadOverlays ? snapshot.bgSignals : [];
+    const lastBg = bgSignalsList.length > 0 ? bgSignalsList[bgSignalsList.length - 1] : null;
+    const bgSig = `${showSpreadOverlays}|${bgSignalsList.length}|${lastBg ? `${lastBg.time}:${lastBg.direction}:${lastBg.level}:${lastBg.opacity}` : ''}|${cfg.use_bg}|${cfg.up_col}|${cfg.dn_col}|${cfg.op1}|${cfg.op2}|${cfg.op3}`;
+    if (lastBgSigRef.current !== bgSig) {
+      bgPrimitiveRef.current?.setData(bgSignalsList, cfg);
+      lastBgSigRef.current = bgSig;
+    }
+
+    const fundingList = snapshot.funding ?? [];
+    const fundingSig = fundingList.map((f) => `${f.symbol}:${f.events?.length ?? 0}`).join('|');
+    const sessionSig = `${candles.length}|${lastTs}|${cfg.base_tf_sec}|${fundingSig}`;
+    if (lastSessionCtxRef.current !== sessionSig) {
+      sessionPrimitiveRef.current?.setContext(candles, cfg.base_tf_sec, fundingList);
+      lastSessionCtxRef.current = sessionSig;
+    }
+
+    const htfList = showSpreadOverlays ? snapshot.htfCandles : [];
+    const htfTail = htfList.slice(-3).map((h) => `${h.tfIndex}:${h.tStart}:${h.high}:${h.low}:${h.close}`).join('|');
+    const htfSig = `${showSpreadOverlays}|${htfList.length}|${htfTail}|${cfg.show1}|${cfg.show2}|${cfg.show3}|${cfg.up1}|${cfg.dn1}|${cfg.up2}|${cfg.dn2}|${cfg.up3}|${cfg.dn3}`;
+    if (lastHtfSigRef.current !== htfSig) {
+      htfPrimitiveRef.current?.setData(htfList, cfg);
+      lastHtfSigRef.current = htfSig;
+    }
+
+    const dCtx = lastDrawingsCtxRef.current;
     if (!dCtx || dCtx.count !== candles.length || dCtx.lastTime !== lastTs || dCtx.tf !== cfg.base_tf_sec) {
       drawingsPrimitiveRef.current?.setContext(candles, cfg.base_tf_sec);
       lastDrawingsCtxRef.current = { count: candles.length, lastTime: lastTs, tf: cfg.base_tf_sec };
@@ -2014,7 +2065,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
 
   return (
     <div
-      className={`chart-pane${isDragging ? ' pane-dragging' : ''}${isDragOver ? ' pane-drag-over' : ''}`}
+      className={`chart-pane${hidden ? ' pane-hidden' : ''}${isDragging ? ' pane-dragging' : ''}${isDragOver ? ' pane-drag-over' : ''}`}
       onMouseDown={() => onActivatePane(pane.id)}
       onDragOver={(e) => {
         if (!canDrag) return;

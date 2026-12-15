@@ -31,6 +31,7 @@ import {
   SpreadConfig,
   SpreadLegsInfo,
   SpreadSnapshot,
+  TabInfo,
   ThemeMode,
   ToastItem,
   UserInfo,
@@ -152,10 +153,17 @@ export function App() {
   const [user, setUser] = useState<UserInfo | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [panes, setPanes] = useState<PaneInfo[]>([]);
+  const [tabs, setTabs] = useState<TabInfo[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem('spread_mtf_active_tab');
+    } catch {
+      return null;
+    }
+  });
   const [alerts, setAlerts] = useState<AlertInfo[]>([]);
   const [drawings, setDrawings] = useState<DrawingInfo[]>([]);
   const [snapshots, setSnapshots] = useState<Record<string, SpreadSnapshot>>({});
-  const [layout, setLayout] = useState<LayoutType>('1x1');
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [editingPane, setEditingPane] = useState<{ pane: PaneInfo; pairOnly: boolean } | null>(null);
   const [confirmClosePane, setConfirmClosePane] = useState<PaneInfo | null>(null);
@@ -193,6 +201,41 @@ export function App() {
   const hiddenSinceRef = useRef<number | null>(null);
   const needsResyncOnVisibleRef = useRef(false);
   const resyncInFlightRef = useRef(false);
+  const initialBuildVersionRef = useRef<string | null>(null);
+  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const draggingPaneIdRef = useRef<string | null>(null);
+  draggingPaneIdRef.current = draggingPaneId;
+  const panesRef = useRef<PaneInfo[]>([]);
+  panesRef.current = panes;
+  const alertsRef = useRef<AlertInfo[]>([]);
+  alertsRef.current = alerts;
+  const drawingsRef = useRef<DrawingInfo[]>([]);
+  drawingsRef.current = drawings;
+
+  const handleHealthResponse = useCallback((h: HealthInfo) => {
+    setHealth(h);
+    if (h.buildVersion && h.buildVersion !== 'dev') {
+      if (initialBuildVersionRef.current === null) {
+        initialBuildVersionRef.current = h.buildVersion;
+      } else if (initialBuildVersionRef.current !== h.buildVersion) {
+        setUpdateAvailable(true);
+      }
+    }
+  }, []);
+
+  const handleApplyUpdate = useCallback(async () => {
+    try {
+      if ('caches' in window) {
+        const keys = await window.caches.keys();
+        await Promise.all(keys.map((k) => window.caches.delete(k)));
+      }
+    } catch {
+      // ignore cache API errors
+    }
+    const u = new URL(window.location.href);
+    u.searchParams.set('_v', String(Date.now()));
+    window.location.replace(u.toString());
+  }, []);
 
   useEffect(() => {
     const mq = window.matchMedia('(max-width: 768px)');
@@ -256,16 +299,34 @@ export function App() {
   const loadWorkspace = useCallback(async () => {
     const ws = await api.getWorkspace();
     const freshHealth = await api.getHealth();
-    setHealth(freshHealth);
+    handleHealthResponse(freshHealth);
     setUser(ws.user);
-    const nextLayout: LayoutType = isValidLayout(ws.user.layout) ? ws.user.layout : '1x1';
-    setLayout(nextLayout);
+    const nextTabs: TabInfo[] =
+      ws.tabs && ws.tabs.length > 0
+        ? ws.tabs
+        : [{ id: '', tabIndex: 0, name: 'Вкладка 1', layout: isValidLayout(ws.user.layout) ? ws.user.layout : '1x1' }];
+    setTabs(nextTabs);
+    let savedTabId: string | null = null;
+    try {
+      savedTabId = window.localStorage.getItem('spread_mtf_active_tab');
+    } catch {
+      savedTabId = null;
+    }
+    const chosenTab = (savedTabId ? nextTabs.find((t) => t.id === savedTabId) : null) ?? nextTabs[0];
+    setActiveTabId(chosenTab.id);
+    try {
+      if (chosenTab.id) window.localStorage.setItem('spread_mtf_active_tab', chosenTab.id);
+    } catch {
+      // ignore
+    }
+    const nextLayout: LayoutType = isValidLayout(chosenTab.layout) ? chosenTab.layout : '1x1';
     setPanes(ws.panes);
     setAlerts(ws.alerts);
     setDrawings(ws.drawings ?? []);
 
+    const tabPanes = chosenTab.id ? ws.panes.filter((p) => p.tabId === chosenTab.id) : ws.panes;
     const visibleCount = LAYOUT_COUNTS[nextLayout] ?? 1;
-    const initialPanes = buildVisibleSlots(ws.panes, visibleCount)
+    const initialPanes = buildVisibleSlots(tabPanes, visibleCount)
       .map((s) => s.pane)
       .filter((p): p is PaneInfo => p !== null);
     await Promise.all(
@@ -278,7 +339,7 @@ export function App() {
         }
       }),
     );
-  }, []);
+  }, [handleHealthResponse]);
 
   useEffect(() => {
     let active = true;
@@ -286,7 +347,7 @@ export function App() {
       try {
         const h = await api.getHealth();
         if (!active) return;
-        setHealth(h);
+        handleHealthResponse(h);
         try {
           await loadWorkspace();
         } catch {
@@ -299,18 +360,42 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [loadWorkspace]);
-
-  const slots = useMemo(
-    () => buildVisibleSlots(panes, LAYOUT_COUNTS[layout] ?? 1),
-    [panes, layout],
-  );
+  }, [loadWorkspace, handleHealthResponse]);
 
   useEffect(() => {
-    visiblePaneIdsRef.current = slots
-      .map((s) => s.pane?.id)
-      .filter((id): id is string => Boolean(id));
-  }, [slots]);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      api.getHealth().then(handleHealthResponse).catch(() => {});
+    }, 5 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [handleHealthResponse]);
+
+  const activeTab = useMemo(
+    () => tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null,
+    [tabs, activeTabId],
+  );
+  const layout: LayoutType = activeTab && isValidLayout(activeTab.layout) ? activeTab.layout : '1x1';
+  const activeTabPanes = useMemo(
+    () => (activeTab ? panes.filter((p) => !activeTab.id || p.tabId === activeTab.id) : panes),
+    [panes, activeTab],
+  );
+  const slots = useMemo(
+    () => buildVisibleSlots(activeTabPanes, LAYOUT_COUNTS[layout] ?? 1),
+    [activeTabPanes, layout],
+  );
+
+  const sendActivePanes = useCallback((paneIds: string[]) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'active_panes', paneIds }));
+    }
+  }, []);
+
+  useEffect(() => {
+    const ids = slots.map((s) => s.pane?.id).filter((id): id is string => Boolean(id));
+    visiblePaneIdsRef.current = ids;
+    sendActivePanes(ids);
+  }, [slots, sendActivePanes]);
 
   const resyncVisiblePanes = useCallback(async () => {
     if (!user || resyncInFlightRef.current) return;
@@ -324,8 +409,11 @@ export function App() {
 
       const [ws] = await Promise.all([
         api.getWorkspace(),
-        api.getHealth().then(setHealth).catch(() => {}),
+        api.getHealth().then(handleHealthResponse).catch(() => {}),
       ]);
+      if (ws.tabs && ws.tabs.length > 0) {
+        setTabs(ws.tabs);
+      }
       setPanes(ws.panes);
       setAlerts(ws.alerts);
       setDrawings(ws.drawings ?? []);
@@ -359,7 +447,7 @@ export function App() {
     } finally {
       resyncInFlightRef.current = false;
     }
-  }, [user]);
+  }, [user, handleHealthResponse]);
 
   // Fetch snapshots for newly exposed panes when switching layout up to 6
   useEffect(() => {
@@ -396,6 +484,7 @@ export function App() {
         pingTimer = window.setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) ws.send('ping');
         }, 20000);
+        ws.send(JSON.stringify({ type: 'active_panes', paneIds: visiblePaneIdsRef.current }));
         if (hasConnectedOnce) {
           if (document.hidden) {
             needsResyncOnVisibleRef.current = true;
@@ -526,17 +615,133 @@ export function App() {
   const handleLogout = async () => {
     await api.logout();
     setUser(null);
+    setTabs([]);
+    setActiveTabId(null);
     setPanes([]);
     setAlerts([]);
     setDrawings([]);
     setSnapshots({});
-    api.getHealth().then(setHealth).catch(() => { });
+    api.getHealth().then(handleHealthResponse).catch(() => { });
   };
+
+  const handleSelectTab = useCallback(
+    async (tabId: string) => {
+      if (tabId === activeTabId) return;
+      setActiveTabId(tabId);
+      setMaximizedPaneId(null);
+      setActivePaneId(null);
+      setMobileActiveSlot(0);
+      try {
+        window.localStorage.setItem('spread_mtf_active_tab', tabId);
+      } catch {
+        // ignore
+      }
+      const targetTab = tabs.find((t) => t.id === tabId);
+      const targetLayout: LayoutType = targetTab && isValidLayout(targetTab.layout) ? targetTab.layout : '1x1';
+      const targetPanes = buildVisibleSlots(
+        panesRef.current.filter((p) => p.tabId === tabId),
+        LAYOUT_COUNTS[targetLayout] ?? 1,
+      )
+        .map((s) => s.pane)
+        .filter((p): p is PaneInfo => p !== null);
+
+      const seq = ++syncSeqRef.current;
+      const results = await Promise.all(
+        targetPanes.map(async (p) => {
+          try {
+            const res = await api.getPaneSnapshot(p.id);
+            return [p.id, { ...res.snapshot, _syncSeq: seq }] as const;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      setSnapshots((prev) => {
+        const next = { ...prev };
+        for (const item of results) {
+          if (item) next[item[0]] = item[1];
+        }
+        return next;
+      });
+    },
+    [activeTabId, tabs],
+  );
+
+  const handleCreateTab = useCallback(async () => {
+    try {
+      const res = await api.createTab();
+      setTabs((prev) => [...prev, res.tab]);
+      setActiveTabId(res.tab.id);
+      setMaximizedPaneId(null);
+      setActivePaneId(null);
+      setMobileActiveSlot(0);
+      try {
+        window.localStorage.setItem('spread_mtf_active_tab', res.tab.id);
+      } catch {
+        // ignore
+      }
+    } catch (err) {
+      pushToast('Вкладки', err instanceof Error ? err.message : 'Не удалось создать вкладку', 'info');
+    }
+  }, [pushToast]);
+
+  const handleRenameTab = useCallback(
+    async (tabId: string, name: string) => {
+      const prevTab = tabs.find((t) => t.id === tabId);
+      setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, name } : t)));
+      try {
+        const res = await api.updateTab(tabId, { name });
+        setTabs((prev) => prev.map((t) => (t.id === tabId ? res.tab : t)));
+      } catch {
+        if (prevTab) setTabs((prev) => prev.map((t) => (t.id === tabId ? prevTab : t)));
+        pushToast('Ошибка', 'Не удалось переименовать вкладку', 'info');
+      }
+    },
+    [tabs, pushToast],
+  );
+
+  const handleDeleteTab = useCallback(
+    async (tabId: string) => {
+      if (tabs.length <= 1) return;
+      const tabPanes = panesRef.current.filter((p) => p.tabId === tabId);
+      if (tabPanes.length > 0 && !window.confirm(`Удалить вкладку и ${tabPanes.length} график(а/ов) на ней?`)) {
+        return;
+      }
+      try {
+        const res = await api.deleteTab(tabId);
+        const deletedIds = new Set(tabPanes.map((p) => p.id));
+        setTabs(res.tabs);
+        setPanes(res.panes);
+        setAlerts((prev) => prev.filter((a) => !deletedIds.has(a.paneId)));
+        setDrawings((prev) => prev.filter((d) => !deletedIds.has(d.paneId)));
+        setSnapshots((prev) => {
+          const copy = { ...prev };
+          for (const id of deletedIds) delete copy[id];
+          return copy;
+        });
+        if (activeTabId === tabId && res.tabs.length > 0) {
+          const nextTabId = res.tabs[0].id;
+          setActiveTabId(nextTabId);
+          setMaximizedPaneId(null);
+          try {
+            window.localStorage.setItem('spread_mtf_active_tab', nextTabId);
+          } catch {
+            // ignore
+          }
+        }
+      } catch (err) {
+        pushToast('Ошибка', err instanceof Error ? err.message : 'Не удалось удалить вкладку', 'info');
+      }
+    },
+    [tabs.length, activeTabId, pushToast],
+  );
 
   const handleLayoutChange = async (nextLayout: LayoutType) => {
     setMaximizedPaneId(null);
-    setLayout(nextLayout);
-    await api.updateLayout(nextLayout);
+    if (activeTab) {
+      setTabs((prev) => prev.map((t) => (t.id === activeTab.id ? { ...t, layout: nextLayout } : t)));
+    }
+    await api.updateLayout(nextLayout, activeTab?.id);
   };
 
   const handleCreatePane = async (payload: {
@@ -548,7 +753,7 @@ export function App() {
     base_tf_sec?: number;
     slot_index?: number;
   }) => {
-    const res = await api.createPane(payload);
+    const res = await api.createPane({ ...payload, tab_id: activeTab?.id ?? undefined });
     setPanes((prev) => [...prev, res.pane]);
     setSnapshots((prev) => ({ ...prev, [res.pane.id]: res.snapshot }));
     if (isMobile) {
@@ -579,20 +784,23 @@ export function App() {
     });
   };
 
-  const handleReorderPane = async (targetSlot: number) => {
-    const sourceId = draggingPaneId;
-    setDraggingPaneId(null);
-    setDragOverSlot(null);
-    if (!sourceId) return;
-    const sourcePane = panes.find((p) => p.id === sourceId);
-    if (!sourcePane || sourcePane.slotIndex === targetSlot) return;
-    try {
-      const res = await api.reorderPane(sourceId, targetSlot);
-      setPanes(res.panes);
-    } catch {
-      pushToast('Ошибка', 'Не удалось поменять окна местами', 'info');
-    }
-  };
+  const handleReorderPane = useCallback(
+    async (targetSlot: number) => {
+      const sourceId = draggingPaneIdRef.current;
+      setDraggingPaneId(null);
+      setDragOverSlot(null);
+      if (!sourceId) return;
+      const sourcePane = panesRef.current.find((p) => p.id === sourceId);
+      if (!sourcePane || sourcePane.slotIndex === targetSlot) return;
+      try {
+        const res = await api.reorderPane(sourceId, targetSlot);
+        setPanes(res.panes);
+      } catch {
+        pushToast('Ошибка', 'Не удалось поменять окна местами', 'info');
+      }
+    },
+    [pushToast],
+  );
 
   const handleChangeTf = useCallback(async (paneId: string, baseTfSec: number) => {
     const res = await api.updatePaneConfig(paneId, { base_tf_sec: baseTfSec });
@@ -636,9 +844,31 @@ export function App() {
 
   const handleCreateAlert = useCallback(
     async (paneId: string, price: number, style?: AlertStyle, triggerSource?: AlertTriggerSource) => {
-      const res = await api.createAlert(paneId, price, style, triggerSource);
-      setAlerts((prev) => (prev.some((a) => a.id === res.alert.id) ? prev : [...prev, res.alert]));
-      pushToast('Алерт установлен', `Уровень ${res.alert.price.toFixed(4)} сохранён (ПКМ — стиль / удалить, ЛКМ — подвинуть)`, 'info');
+      const tempId = `tmp-alert-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const optimisticAlert: AlertInfo = {
+        id: tempId,
+        paneId,
+        price,
+        direction: 'above',
+        active: true,
+        createdAt: Math.floor(Date.now() / 1000),
+        style,
+        triggerSource: triggerSource ?? 'mid',
+      };
+      setAlerts((prev) => [...prev, optimisticAlert]);
+      try {
+        const res = await api.createAlert(paneId, price, style, triggerSource);
+        setAlerts((prev) => {
+          const withoutTemp = prev.filter((a) => a.id !== tempId);
+          return withoutTemp.some((a) => a.id === res.alert.id)
+            ? withoutTemp.map((a) => (a.id === res.alert.id ? res.alert : a))
+            : [...withoutTemp, res.alert];
+        });
+        pushToast('Алерт установлен', `Уровень ${res.alert.price.toFixed(4)} сохранён (ПКМ — стиль / удалить, ЛКМ — подвинуть)`, 'info');
+      } catch {
+        setAlerts((prev) => prev.filter((a) => a.id !== tempId));
+        pushToast('Ошибка', 'Не удалось сохранить алерт', 'info');
+      }
     },
     [pushToast],
   );
@@ -648,31 +878,107 @@ export function App() {
       alertId: string,
       update: { price?: number; style?: AlertStyle; trigger_source?: AlertTriggerSource },
     ) => {
-      const res = await api.updateAlert(alertId, update);
-      setAlerts((prev) => prev.map((a) => (a.id === res.alert.id ? res.alert : a)));
+      const prevAlert = alertsRef.current.find((a) => a.id === alertId);
+      setAlerts((prev) =>
+        prev.map((a) =>
+          a.id === alertId
+            ? {
+                ...a,
+                ...(update.price !== undefined ? { price: update.price } : {}),
+                ...(update.style !== undefined ? { style: update.style } : {}),
+                ...(update.trigger_source !== undefined ? { triggerSource: update.trigger_source } : {}),
+              }
+            : a,
+        ),
+      );
+      try {
+        const res = await api.updateAlert(alertId, update);
+        setAlerts((prev) => prev.map((a) => (a.id === res.alert.id ? res.alert : a)));
+      } catch {
+        if (prevAlert) {
+          setAlerts((prev) => prev.map((a) => (a.id === alertId ? prevAlert : a)));
+        }
+        pushToast('Ошибка', 'Не удалось обновить алерт', 'info');
+      }
     },
-    [],
+    [pushToast],
   );
 
-  const handleDeleteAlert = useCallback(async (alertId: string) => {
-    await api.deleteAlert(alertId);
-    setAlerts((prev) => prev.filter((a) => a.id !== alertId));
-  }, []);
+  const handleDeleteAlert = useCallback(
+    async (alertId: string) => {
+      const prevAlert = alertsRef.current.find((a) => a.id === alertId);
+      setAlerts((prev) => prev.filter((a) => a.id !== alertId));
+      try {
+        await api.deleteAlert(alertId);
+      } catch {
+        if (prevAlert) {
+          setAlerts((prev) => (prev.some((a) => a.id === alertId) ? prev : [...prev, prevAlert]));
+        }
+        pushToast('Ошибка', 'Не удалось удалить алерт', 'info');
+      }
+    },
+    [pushToast],
+  );
 
-  const handleCreateDrawing = useCallback(async (paneId: string, kind: DrawingKind, data: DrawingData) => {
-    const res = await api.createDrawing(paneId, kind, data);
-    setDrawings((prev) => [...prev, res.drawing]);
-  }, []);
+  const handleCreateDrawing = useCallback(
+    async (paneId: string, kind: DrawingKind, data: DrawingData) => {
+      const tempId = `tmp-draw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const optimisticDrawing: DrawingInfo = {
+        id: tempId,
+        paneId,
+        kind,
+        data,
+        createdAt: Math.floor(Date.now() / 1000),
+      };
+      setDrawings((prev) => [...prev, optimisticDrawing]);
+      try {
+        const res = await api.createDrawing(paneId, kind, data);
+        setDrawings((prev) => {
+          const withoutTemp = prev.filter((d) => d.id !== tempId);
+          return withoutTemp.some((d) => d.id === res.drawing.id)
+            ? withoutTemp.map((d) => (d.id === res.drawing.id ? res.drawing : d))
+            : [...withoutTemp, res.drawing];
+        });
+      } catch {
+        setDrawings((prev) => prev.filter((d) => d.id !== tempId));
+        pushToast('Ошибка', 'Не удалось сохранить рисунок', 'info');
+      }
+    },
+    [pushToast],
+  );
 
-  const handleUpdateDrawing = useCallback(async (drawingId: string, data: DrawingData) => {
-    const res = await api.updateDrawing(drawingId, data);
-    setDrawings((prev) => prev.map((d) => (d.id === res.drawing.id ? res.drawing : d)));
-  }, []);
+  const handleUpdateDrawing = useCallback(
+    async (drawingId: string, data: DrawingData) => {
+      const prevDrawing = drawingsRef.current.find((d) => d.id === drawingId);
+      setDrawings((prev) => prev.map((d) => (d.id === drawingId ? { ...d, data } : d)));
+      try {
+        const res = await api.updateDrawing(drawingId, data);
+        setDrawings((prev) => prev.map((d) => (d.id === res.drawing.id ? res.drawing : d)));
+      } catch {
+        if (prevDrawing) {
+          setDrawings((prev) => prev.map((d) => (d.id === drawingId ? prevDrawing : d)));
+        }
+        pushToast('Ошибка', 'Не удалось обновить рисунок', 'info');
+      }
+    },
+    [pushToast],
+  );
 
-  const handleDeleteDrawing = useCallback(async (drawingId: string) => {
-    await api.deleteDrawing(drawingId);
-    setDrawings((prev) => prev.filter((d) => d.id !== drawingId));
-  }, []);
+  const handleDeleteDrawing = useCallback(
+    async (drawingId: string) => {
+      const prevDrawing = drawingsRef.current.find((d) => d.id === drawingId);
+      setDrawings((prev) => prev.filter((d) => d.id !== drawingId));
+      try {
+        await api.deleteDrawing(drawingId);
+      } catch {
+        if (prevDrawing) {
+          setDrawings((prev) => (prev.some((d) => d.id === drawingId) ? prev : [...prev, prevDrawing]));
+        }
+        pushToast('Ошибка', 'Не удалось удалить рисунок', 'info');
+      }
+    },
+    [pushToast],
+  );
 
   const handleClearDrawings = async (paneId: string) => {
     await api.clearPaneDrawings(paneId);
@@ -716,11 +1022,7 @@ export function App() {
   const safeMobileSlot = Math.min(mobileActiveSlot, Math.max(0, slots.length - 1));
   const useMobileTabs = isMobile && slots.length > 1 && !maximizedPane;
 
-  const visibleSlots = maximizedPane
-    ? [{ slotIndex: maximizedPane.slotIndex, pane: maximizedPane }]
-    : useMobileTabs && mobileView === 'single'
-    ? [slots[safeMobileSlot]]
-    : slots;
+  const visibleSlots = useMobileTabs && mobileView === 'single' && !maximizedPane ? [slots[safeMobileSlot]] : slots;
 
   const gridClass = maximizedPane
     ? 'grid-1x1'
@@ -797,10 +1099,18 @@ export function App() {
     <div className="app-shell">
       <TopBar
         user={user}
+        tabs={tabs}
+        activeTabId={activeTab?.id ?? null}
         layout={layout}
         theme={theme}
+        updateAvailable={updateAvailable}
+        onSelectTab={handleSelectTab}
+        onCreateTab={handleCreateTab}
+        onRenameTab={handleRenameTab}
+        onDeleteTab={handleDeleteTab}
         onLayoutChange={handleLayoutChange}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onApplyUpdate={handleApplyUpdate}
         onLogout={handleLogout}
       />
 
@@ -850,8 +1160,9 @@ export function App() {
         />
 
         <main className={`charts-grid ${gridClass}`}>
-          {visibleSlots.map(({ slotIndex, pane }) =>
-            pane ? (
+          {visibleSlots.map(({ slotIndex, pane }) => {
+            const isHiddenByMaximize = Boolean(maximizedPane && pane?.id !== maximizedPane.id);
+            return pane ? (
               <SpreadChartPane
                 key={pane.id}
                 pane={pane}
@@ -864,6 +1175,7 @@ export function App() {
                 magnetEnabled={magnetEnabled}
                 drawingsLocked={drawingsLocked}
                 isActivePane={activePaneId === pane.id}
+                hidden={isHiddenByMaximize}
                 isMaximized={maximizedPaneId === pane.id}
                 canMaximize={slots.length > 1 || maximizedPaneId === pane.id}
                 canDrag={canDragPanes}
@@ -893,7 +1205,7 @@ export function App() {
             ) : (
               <div
                 key={`empty-${slotIndex}`}
-                className={`empty-slot-pane${canDragPanes && dragOverSlot === slotIndex && draggingPaneId ? ' pane-drag-over' : ''}`}
+                className={`empty-slot-pane${maximizedPane ? ' pane-hidden' : ''}${canDragPanes && dragOverSlot === slotIndex && draggingPaneId ? ' pane-drag-over' : ''}`}
                 onDragOver={(e) => {
                   if (!canDragPanes || !draggingPaneId) return;
                   e.preventDefault();
@@ -936,8 +1248,8 @@ export function App() {
                   </button>
                 </div>
               </div>
-            ),
-          )}
+            );
+          })}
         </main>
       </div>
 

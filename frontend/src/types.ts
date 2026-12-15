@@ -34,6 +34,7 @@ export interface HealthInfo {
   telegramBotUsername: string;
   passwordAuthEnabled?: boolean;
   devAuthBypass: boolean;
+  buildVersion?: string;
 }
 
 export interface UserInfo {
@@ -103,8 +104,16 @@ export interface SpreadConfig {
   funding_alerts_enabled?: boolean;
 }
 
+export interface TabInfo {
+  id: string;
+  tabIndex: number;
+  name: string;
+  layout: LayoutType;
+}
+
 export interface PaneInfo {
   id: string;
+  tabId: string;
   slotIndex: number;
   config: SpreadConfig;
 }
@@ -295,6 +304,7 @@ export interface SpreadSnapshot {
 
 export interface WorkspaceResponse {
   user: UserInfo;
+  tabs?: TabInfo[];
   panes: PaneInfo[];
   alerts: AlertInfo[];
   drawings: DrawingInfo[];

@@ -1106,3 +1106,59 @@ def test_usdrubf_eurrubf_two_stage_funding_formula():
     assert all(it["hasSpotForecast"] is True for it in items)
     assert all(it["forecastSource"] == "otc_est" for it in items)
     assert all(it["forecastRubPerLot"] is not None for it in items)
+
+
+def test_workspace_tabs_crud_and_active_pane_filtering(tmp_path: Path):
+    settings = Settings(
+        data_provider="mock",
+        dev_auth_bypass=True,
+        allowed_telegram_ids="",
+        telegram_bot_token="",
+        simulate_live_ticks=False,
+        db_path=str(tmp_path / "tabs_test.db"),
+        session_secret="test-secret",
+    )
+    provider = MoexIssProvider(simulate_live=False, force_mock=True)
+    app = create_app(settings_override=settings, provider_override=provider)
+    with TestClient(app) as client:
+        assert client.post("/api/auth/dev", json={"username": "alex", "telegram_id": 555888}).status_code == 200
+        ws = client.get("/api/workspace").json()
+        assert len(ws["tabs"]) == 1
+        tab1_id = ws["tabs"][0]["id"]
+
+        # Create tab 2 and rename it
+        r_tab2 = client.post("/api/tabs", json={"name": "Фьючерсы", "layout": "2x2"})
+        assert r_tab2.status_code == 200
+        tab2_id = r_tab2.json()["tab"]["id"]
+        assert r_tab2.json()["tab"]["name"] == "Фьючерсы"
+
+        r_ren = client.put(f"/api/tabs/{tab2_id}", json={"name": "Спреды 2"})
+        assert r_ren.status_code == 200
+        assert r_ren.json()["tab"]["name"] == "Спреды 2"
+
+        # Create panes in tab1 and tab2 independently
+        r_p1 = client.post("/api/panes", json={"mode": "single", "instrument1": "SBER", "tab_id": tab1_id})
+        r_p2 = client.post("/api/panes", json={"mode": "single", "instrument1": "GAZP", "tab_id": tab2_id})
+        assert r_p1.status_code == 200 and r_p2.status_code == 200
+        p1_id = r_p1.json()["pane"]["id"]
+        p2_id = r_p2.json()["pane"]["id"]
+        assert r_p1.json()["pane"]["tabId"] == tab1_id
+        assert r_p2.json()["pane"]["tabId"] == tab2_id
+
+        # Active panes WS filter on Hub
+        hub = app.state.hub
+        fake_ws = object()
+        hub._ws_clients[ws["user"]["id"]].add(fake_ws)
+        hub.set_ws_active_panes(fake_ws, [p1_id])
+        assert hub._is_pane_watched_by_user(ws["user"]["id"], p1_id) is True
+        assert hub._is_pane_watched_by_user(ws["user"]["id"], p2_id) is False
+        hub.unregister_ws(ws["user"]["id"], fake_ws)
+
+        # Cannot delete last tab if only 1 left, but can delete tab2 (and it removes p2)
+        r_del2 = client.delete(f"/api/tabs/{tab2_id}")
+        assert r_del2.status_code == 200
+        assert len(r_del2.json()["tabs"]) == 1
+        assert [p["id"] for p in r_del2.json()["panes"]] == [p1_id]
+
+        r_del1 = client.delete(f"/api/tabs/{tab1_id}")
+        assert r_del1.status_code == 400

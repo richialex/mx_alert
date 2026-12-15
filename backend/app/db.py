@@ -90,11 +90,21 @@ class UserRecord:
 
 
 @dataclass
+class TabRecord:
+    id: str
+    user_id: str
+    tab_index: int
+    name: str
+    layout: str
+
+
+@dataclass
 class PaneRecord:
     id: str
     user_id: str
     slot_index: int
     config: dict[str, Any]
+    tab_id: str = ""
 
 
 @dataclass
@@ -146,15 +156,25 @@ class Database:
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_tg_id
                     ON users(telegram_id) WHERE telegram_id IS NOT NULL;
 
+                CREATE TABLE IF NOT EXISTS tabs (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    tab_index INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    layout TEXT NOT NULL DEFAULT '1x1',
+                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_tabs_user_idx
+                    ON tabs(user_id, tab_index);
+
                 CREATE TABLE IF NOT EXISTS panes (
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL,
+                    tab_id TEXT NOT NULL DEFAULT '',
                     slot_index INTEGER NOT NULL,
                     config_json TEXT NOT NULL,
                     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
                 );
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_panes_user_slot
-                    ON panes(user_id, slot_index);
 
                 CREATE TABLE IF NOT EXISTS alerts (
                     id TEXT PRIMARY KEY,
@@ -186,6 +206,33 @@ class Database:
                     ON drawings(pane_id);
                 """
             )
+            pane_cols = {r["name"] for r in cur.execute("PRAGMA table_info(panes)").fetchall()}
+            if "tab_id" not in pane_cols:
+                cur.execute("ALTER TABLE panes ADD COLUMN tab_id TEXT NOT NULL DEFAULT ''")
+            cur.execute("DROP INDEX IF EXISTS idx_panes_user_slot")
+            cur.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_panes_user_tab_slot ON panes(user_id, tab_id, slot_index)"
+            )
+            # Migrate existing users & panes without tabs
+            users_rows = cur.execute("SELECT id, layout FROM users").fetchall()
+            for u in users_rows:
+                uid = u["id"]
+                t_row = cur.execute(
+                    "SELECT id FROM tabs WHERE user_id = ? ORDER BY tab_index ASC LIMIT 1",
+                    (uid,),
+                ).fetchone()
+                if t_row is None:
+                    default_tab_id = uuid.uuid4().hex
+                    cur.execute(
+                        "INSERT INTO tabs (id, user_id, tab_index, name, layout) VALUES (?, ?, 0, 'Вкладка 1', ?)",
+                        (default_tab_id, uid, u["layout"] or "1x1"),
+                    )
+                else:
+                    default_tab_id = t_row["id"]
+                cur.execute(
+                    "UPDATE panes SET tab_id = ? WHERE user_id = ? AND (tab_id IS NULL OR tab_id = '')",
+                    (default_tab_id, uid),
+                )
             alert_cols = {r["name"] for r in cur.execute("PRAGMA table_info(alerts)").fetchall()}
             if "style_json" not in alert_cols:
                 cur.execute("ALTER TABLE alerts ADD COLUMN style_json TEXT")
@@ -207,12 +254,24 @@ class Database:
             created_at=row["created_at"],
         )
 
+    def _row_to_tab(self, row: sqlite3.Row) -> TabRecord:
+        return TabRecord(
+            id=row["id"],
+            user_id=row["user_id"],
+            tab_index=int(row["tab_index"]),
+            name=row["name"],
+            layout=row["layout"],
+        )
+
     def _row_to_pane(self, row: sqlite3.Row) -> PaneRecord:
+        keys = row.keys()
+        tab_id = str(row["tab_id"] or "") if "tab_id" in keys else ""
         return PaneRecord(
             id=row["id"],
             user_id=row["user_id"],
             slot_index=row["slot_index"],
             config=json.loads(row["config_json"]),
+            tab_id=tab_id,
         )
 
     def _row_to_alert(self, row: sqlite3.Row) -> AlertRecord:
@@ -331,9 +390,149 @@ class Database:
             created = cur.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
             return self._row_to_user(created)
 
-    def update_user_layout(self, user_id: str, layout: str) -> None:
+    def ensure_default_tab(self, user_id: str) -> TabRecord:
         with self._lock:
-            self._conn.execute("UPDATE users SET layout = ? WHERE id = ?", (layout, user_id))
+            cur = self._conn.cursor()
+            row = cur.execute(
+                "SELECT * FROM tabs WHERE user_id = ? ORDER BY tab_index ASC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            if row:
+                return self._row_to_tab(row)
+            user_row = cur.execute("SELECT layout FROM users WHERE id = ?", (user_id,)).fetchone()
+            layout = (user_row["layout"] if user_row else None) or "1x1"
+            tab_id = uuid.uuid4().hex
+            cur.execute(
+                "INSERT INTO tabs (id, user_id, tab_index, name, layout) VALUES (?, ?, 0, 'Вкладка 1', ?)",
+                (tab_id, user_id, layout),
+            )
+            self._conn.commit()
+            created = cur.execute("SELECT * FROM tabs WHERE id = ?", (tab_id,)).fetchone()
+            return self._row_to_tab(created)
+
+    def get_user_tabs(self, user_id: str) -> list[TabRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tabs WHERE user_id = ? ORDER BY tab_index ASC",
+                (user_id,),
+            ).fetchall()
+            if not rows:
+                return [self.ensure_default_tab(user_id)]
+            return [self._row_to_tab(r) for r in rows]
+
+    def get_tab(self, tab_id: str) -> TabRecord | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM tabs WHERE id = ?", (tab_id,)).fetchone()
+            return self._row_to_tab(row) if row else None
+
+    def create_tab(
+        self,
+        user_id: str,
+        name: str | None = None,
+        layout: str = "1x1",
+    ) -> TabRecord:
+        with self._lock:
+            cur = self._conn.cursor()
+            rows = cur.execute(
+                "SELECT tab_index FROM tabs WHERE user_id = ? ORDER BY tab_index ASC",
+                (user_id,),
+            ).fetchall()
+            if len(rows) >= 5:
+                raise ValueError("Максимум 5 вкладок")
+            next_idx = len(rows)
+            clean_name = (name or "").strip()[:32] or f"Вкладка {next_idx + 1}"
+            tab_id = uuid.uuid4().hex
+            cur.execute(
+                "INSERT INTO tabs (id, user_id, tab_index, name, layout) VALUES (?, ?, ?, ?, ?)",
+                (tab_id, user_id, next_idx, clean_name, layout),
+            )
+            self._conn.commit()
+            created = cur.execute("SELECT * FROM tabs WHERE id = ?", (tab_id,)).fetchone()
+            return self._row_to_tab(created)
+
+    def update_tab(
+        self,
+        tab_id: str,
+        user_id: str,
+        *,
+        name: str | None = None,
+        layout: str | None = None,
+    ) -> TabRecord | None:
+        with self._lock:
+            cur = self._conn.cursor()
+            row = cur.execute(
+                "SELECT * FROM tabs WHERE id = ? AND user_id = ?",
+                (tab_id, user_id),
+            ).fetchone()
+            if not row:
+                return None
+            next_name = (name.strip()[:32] or row["name"]) if name is not None else row["name"]
+            next_layout = layout if layout is not None else row["layout"]
+            cur.execute(
+                "UPDATE tabs SET name = ?, layout = ? WHERE id = ? AND user_id = ?",
+                (next_name, next_layout, tab_id, user_id),
+            )
+            if int(row["tab_index"]) == 0 and layout is not None:
+                cur.execute("UPDATE users SET layout = ? WHERE id = ?", (next_layout, user_id))
+            self._conn.commit()
+            updated = cur.execute("SELECT * FROM tabs WHERE id = ?", (tab_id,)).fetchone()
+            return self._row_to_tab(updated) if updated else None
+
+    def delete_tab(self, tab_id: str, user_id: str) -> tuple[bool, list[str]]:
+        with self._lock:
+            cur = self._conn.cursor()
+            all_tabs = cur.execute(
+                "SELECT id FROM tabs WHERE user_id = ? ORDER BY tab_index ASC",
+                (user_id,),
+            ).fetchall()
+            if not any(r["id"] == tab_id for r in all_tabs):
+                return False, []
+            if len(all_tabs) <= 1:
+                raise ValueError("Нельзя удалить последнюю вкладку")
+            pane_rows = cur.execute(
+                "SELECT id FROM panes WHERE user_id = ? AND tab_id = ?",
+                (user_id, tab_id),
+            ).fetchall()
+            pane_ids = [str(r["id"]) for r in pane_rows]
+            for pid in pane_ids:
+                cur.execute("DELETE FROM drawings WHERE pane_id = ? AND user_id = ?", (pid, user_id))
+                cur.execute("DELETE FROM alerts WHERE pane_id = ? AND user_id = ?", (pid, user_id))
+                cur.execute("DELETE FROM panes WHERE id = ? AND user_id = ?", (pid, user_id))
+            cur.execute("DELETE FROM tabs WHERE id = ? AND user_id = ?", (tab_id, user_id))
+            remaining = cur.execute(
+                "SELECT id, tab_index FROM tabs WHERE user_id = ? ORDER BY tab_index ASC",
+                (user_id,),
+            ).fetchall()
+            for new_idx, r in enumerate(remaining):
+                if int(r["tab_index"]) != new_idx:
+                    cur.execute("UPDATE tabs SET tab_index = ? WHERE id = ?", (new_idx, r["id"]))
+            self._conn.commit()
+            return True, pane_ids
+
+    def update_user_layout(self, user_id: str, layout: str, tab_id: str | None = None) -> None:
+        with self._lock:
+            cur = self._conn.cursor()
+            if tab_id:
+                row = cur.execute(
+                    "SELECT tab_index FROM tabs WHERE id = ? AND user_id = ?",
+                    (tab_id, user_id),
+                ).fetchone()
+                if row:
+                    cur.execute(
+                        "UPDATE tabs SET layout = ? WHERE id = ? AND user_id = ?",
+                        (layout, tab_id, user_id),
+                    )
+                    if int(row["tab_index"]) == 0:
+                        cur.execute("UPDATE users SET layout = ? WHERE id = ?", (layout, user_id))
+                    self._conn.commit()
+                    return
+            cur.execute("UPDATE users SET layout = ? WHERE id = ?", (layout, user_id))
+            first_tab = cur.execute(
+                "SELECT id FROM tabs WHERE user_id = ? ORDER BY tab_index ASC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            if first_tab:
+                cur.execute("UPDATE tabs SET layout = ? WHERE id = ?", (layout, first_tab["id"]))
             self._conn.commit()
 
     def update_user_telegram_id(self, user_id: str, telegram_id: int) -> UserRecord | None:
@@ -353,7 +552,7 @@ class Database:
     def get_user_panes(self, user_id: str) -> list[PaneRecord]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM panes WHERE user_id = ? ORDER BY slot_index ASC",
+                "SELECT * FROM panes WHERE user_id = ? ORDER BY tab_id ASC, slot_index ASC",
                 (user_id,),
             ).fetchall()
             return [self._row_to_pane(r) for r in rows]
@@ -384,12 +583,24 @@ class Database:
         user_id: str,
         config: dict[str, Any],
         slot_index: int | None = None,
+        tab_id: str | None = None,
     ) -> PaneRecord:
         with self._lock:
             cur = self._conn.cursor()
+            if tab_id:
+                tab_row = cur.execute(
+                    "SELECT id FROM tabs WHERE id = ? AND user_id = ?",
+                    (tab_id, user_id),
+                ).fetchone()
+                if not tab_row:
+                    raise ValueError("Tab not found")
+                effective_tab_id = str(tab_row["id"])
+            else:
+                effective_tab_id = self.ensure_default_tab(user_id).id
+
             rows = cur.execute(
-                "SELECT slot_index FROM panes WHERE user_id = ? ORDER BY slot_index ASC",
-                (user_id,),
+                "SELECT slot_index FROM panes WHERE user_id = ? AND tab_id = ? ORDER BY slot_index ASC",
+                (user_id, effective_tab_id),
             ).fetchall()
             if len(rows) >= 6:
                 raise ValueError("Maximum 6 panes allowed")
@@ -404,8 +615,8 @@ class Database:
                 chosen_slot = next((i for i in range(6) if i not in used), len(rows))
             pane_id = uuid.uuid4().hex
             cur.execute(
-                "INSERT INTO panes (id, user_id, slot_index, config_json) VALUES (?, ?, ?, ?)",
-                (pane_id, user_id, chosen_slot, json.dumps(config)),
+                "INSERT INTO panes (id, user_id, tab_id, slot_index, config_json) VALUES (?, ?, ?, ?, ?)",
+                (pane_id, user_id, effective_tab_id, chosen_slot, json.dumps(config)),
             )
             self._conn.commit()
             row = cur.execute("SELECT * FROM panes WHERE id = ?", (pane_id,)).fetchone()
@@ -414,14 +625,19 @@ class Database:
     def delete_pane(self, pane_id: str, user_id: str) -> bool:
         with self._lock:
             cur = self._conn.cursor()
+            target_row = cur.execute(
+                "SELECT tab_id FROM panes WHERE id = ? AND user_id = ?",
+                (pane_id, user_id),
+            ).fetchone()
+            target_tab_id = str(target_row["tab_id"] or "") if target_row else ""
             cur.execute("DELETE FROM drawings WHERE pane_id = ? AND user_id = ?", (pane_id, user_id))
             cur.execute("DELETE FROM alerts WHERE pane_id = ? AND user_id = ?", (pane_id, user_id))
             cur.execute("DELETE FROM panes WHERE id = ? AND user_id = ?", (pane_id, user_id))
             deleted = cur.rowcount > 0
             if deleted:
                 rows = cur.execute(
-                    "SELECT id, slot_index FROM panes WHERE user_id = ? ORDER BY slot_index ASC",
-                    (user_id,),
+                    "SELECT id, slot_index FROM panes WHERE user_id = ? AND tab_id = ? ORDER BY slot_index ASC",
+                    (user_id, target_tab_id),
                 ).fetchall()
                 for new_idx, r in enumerate(rows):
                     if int(r["slot_index"]) != new_idx:
@@ -438,18 +654,19 @@ class Database:
         with self._lock:
             cur = self._conn.cursor()
             pane_a = cur.execute(
-                "SELECT id, slot_index FROM panes WHERE id = ? AND user_id = ?",
+                "SELECT id, slot_index, tab_id FROM panes WHERE id = ? AND user_id = ?",
                 (pane_id, user_id),
             ).fetchone()
             if not pane_a:
                 raise KeyError("Pane not found")
             old_slot = int(pane_a["slot_index"])
+            tab_id = str(pane_a["tab_id"] or "")
             if old_slot == target_slot:
                 return self.get_user_panes(user_id)
 
             pane_b = cur.execute(
-                "SELECT id FROM panes WHERE user_id = ? AND slot_index = ?",
-                (user_id, target_slot),
+                "SELECT id FROM panes WHERE user_id = ? AND tab_id = ? AND slot_index = ?",
+                (user_id, tab_id, target_slot),
             ).fetchone()
             if pane_b:
                 cur.execute("UPDATE panes SET slot_index = -1 WHERE id = ?", (pane_id,))
