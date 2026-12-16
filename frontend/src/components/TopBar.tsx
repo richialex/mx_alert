@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Activity, LogOut, Moon, Plus, RefreshCw, Sun, X } from 'lucide-react';
+import { Activity, LogOut, Moon, Plus, Sun, X } from 'lucide-react';
 import { LAYOUT_ROWS, LayoutSchematicIcon } from '../layouts';
 import { LayoutType, TabInfo, ThemeMode, UserInfo } from '../types';
 
@@ -9,14 +9,12 @@ interface Props {
   activeTabId: string | null;
   layout: LayoutType;
   theme: ThemeMode;
-  updateAvailable?: boolean;
   onSelectTab: (tabId: string) => void;
   onCreateTab: () => void;
   onRenameTab: (tabId: string, name: string) => void;
   onDeleteTab: (tabId: string) => void;
   onLayoutChange: (layout: LayoutType) => void;
   onToggleTheme: () => void;
-  onApplyUpdate?: () => void;
   onLogout: () => void;
 }
 
@@ -26,14 +24,12 @@ export const TopBar: React.FC<Props> = React.memo(({
   activeTabId,
   layout,
   theme,
-  updateAvailable = false,
   onSelectTab,
   onCreateTab,
   onRenameTab,
   onDeleteTab,
   onLayoutChange,
   onToggleTheme,
-  onApplyUpdate,
   onLogout,
 }) => {
   const [layoutOpen, setLayoutOpen] = useState(false);
@@ -146,18 +142,6 @@ export const TopBar: React.FC<Props> = React.memo(({
       </div>
 
       <div className="topbar-right">
-        {updateAvailable && onApplyUpdate && (
-          <button
-            type="button"
-            className="update-pill-btn"
-            onClick={onApplyUpdate}
-            title="Доступно обновление — нажмите, чтобы обновить"
-          >
-            <RefreshCw size={12} />
-            <span>Обновить</span>
-          </button>
-        )}
-
         <div className="layout-picker-wrap" ref={pickerRef}>
           <button
             type="button"

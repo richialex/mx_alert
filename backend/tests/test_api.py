@@ -109,8 +109,15 @@ def test_api_workspace_snapshot_and_alerts(tmp_path: Path):
         spread_pane = r_spread.json()["pane"]
         snap = r_spread.json()["snapshot"]
         assert spread_pane["config"]["mode"] == "spread"
-        assert snap["table"] is not None
+        assert spread_pane["config"]["mtf_enabled"] is False
+        assert snap["table"] is None
         assert snap["lastPrice"] is not None
+
+        # Enable MTF indicator on the spread pane and verify table is computed
+        r_mtf = client.put(f"/api/panes/{spread_pane['id']}", json={"mtf_enabled": True})
+        assert r_mtf.status_code == 200
+        assert r_mtf.json()["pane"]["config"]["mtf_enabled"] is True
+        assert r_mtf.json()["snapshot"]["table"] is not None
 
         # Fill up to 6 panes, then verify 7th returns 400
         for sym in ("GAZP", "LKOH", "ROSN", "YDEX"):
@@ -599,6 +606,7 @@ def test_mtf_signal_no_startup_duplicate_or_intrabar_bounce_spam(tmp_path: Path)
                 "show2": True,
                 "tf2_sec": 900,
                 "show3": False,
+                "mtf_enabled": True,
                 "mtf_alerts_enabled": True,
                 "mtf_alert_lvl1": True,
                 "mtf_alert_lvl2": True,

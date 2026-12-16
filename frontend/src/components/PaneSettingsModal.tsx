@@ -5,7 +5,7 @@ import { TickerAutocomplete } from './TickerAutocomplete';
 
 interface Props {
   pane: PaneInfo;
-  pairOnly?: boolean;
+  section?: 'pair' | 'mtf';
   onClose: () => void;
   onSave: (paneId: string, config: SpreadConfig) => Promise<void>;
 }
@@ -20,7 +20,8 @@ const TF_OPTIONS = [
   { label: '1D', value: 86400 },
 ];
 
-export const PaneSettingsModal: React.FC<Props> = ({ pane, pairOnly = false, onClose, onSave }) => {
+export const PaneSettingsModal: React.FC<Props> = ({ pane, section = 'pair', onClose, onSave }) => {
+  const isMtfSection = section === 'mtf' && pane.config.mode !== 'single';
   const [form, setForm] = useState<SpreadConfig>({
     ...pane.config,
     mtf_alert_lvl1: pane.config.mtf_alert_lvl1 ?? true,
@@ -50,16 +51,14 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, pairOnly = false, onC
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className={pairOnly ? 'modal-card modal-card-sm' : 'modal-card'} onClick={(e) => e.stopPropagation()}>
+      <div className={isMtfSection ? 'modal-card' : 'modal-card modal-card-sm'} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h3>
-            {pairOnly
-              ? form.mode === 'single'
-                ? `Смена инструмента — окно #${pane.slotIndex + 1}`
-                : `Смена пары — окно #${pane.slotIndex + 1}`
+            {isMtfSection
+              ? `Настройки индикатора MTF — ${form.instrument1}/${form.instrument2}`
               : form.mode === 'single'
               ? `Настройки графика — окно #${pane.slotIndex + 1}`
-              : `Настройки Spread MTF — окно #${pane.slotIndex + 1}`}
+              : `Настройки спреда — окно #${pane.slotIndex + 1}`}
           </h3>
           <button type="button" className="icon-btn" onClick={onClose}>
             <X size={16} />
@@ -67,65 +66,65 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, pairOnly = false, onC
         </div>
 
         <form onSubmit={handleSubmit} className="modal-body">
-          {form.mode === 'single' ? (
-            <div className="settings-section">
-              <div className="section-title">Инструмент</div>
-              <label className="field">
-                <span>Тикер (MOEX / FORTS)</span>
-                <TickerAutocomplete
-                  value={form.instrument1}
-                  onChange={(val) => set('instrument1', val)}
-                  placeholder="TATN или CNYRUBF"
-                />
-              </label>
-            </div>
+          {!isMtfSection ? (
+            form.mode === 'single' ? (
+              <div className="settings-section">
+                <div className="section-title">Инструмент</div>
+                <label className="field">
+                  <span>Тикер (MOEX / FORTS)</span>
+                  <TickerAutocomplete
+                    value={form.instrument1}
+                    onChange={(val) => set('instrument1', val)}
+                    placeholder="TATN или CNYRUBF"
+                  />
+                </label>
+              </div>
+            ) : (
+              <div className="settings-section">
+                <div className="section-title">Инструменты и спред</div>
+                <div className="grid-2">
+                  <label className="field">
+                    <span>Instrument 1</span>
+                    <TickerAutocomplete
+                      value={form.instrument1}
+                      onChange={(val) => set('instrument1', val)}
+                      placeholder="TATN или CNY-12.26"
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Instrument 2</span>
+                    <TickerAutocomplete
+                      value={form.instrument2}
+                      onChange={(val) => set('instrument2', val)}
+                      placeholder="TATNP или CNYRUBF"
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Multiplier</span>
+                    <input
+                      type="number"
+                      step="any"
+                      value={form.multiplier}
+                      onChange={(e) => set('multiplier', Number(e.target.value) || 1)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Spread Calculation</span>
+                    <select
+                      value={form.spread_type}
+                      onChange={(e) => set('spread_type', e.target.value as 'Divide' | 'Subtract')}
+                    >
+                      <option value="Divide">Divide</option>
+                      <option value="Subtract">Subtract</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+            )
           ) : (
             <>
           <div className="settings-section">
-            <div className="section-title">1. Инструменты и спред</div>
-            <div className="grid-2">
-              <label className="field">
-                <span>Instrument 1</span>
-                <TickerAutocomplete
-                  value={form.instrument1}
-                  onChange={(val) => set('instrument1', val)}
-                  placeholder="TATN или CNY-12.26"
-                />
-              </label>
-              <label className="field">
-                <span>Instrument 2</span>
-                <TickerAutocomplete
-                  value={form.instrument2}
-                  onChange={(val) => set('instrument2', val)}
-                  placeholder="TATNP или CNYRUBF"
-                />
-              </label>
-              <label className="field">
-                <span>Multiplier</span>
-                <input
-                  type="number"
-                  step="any"
-                  value={form.multiplier}
-                  onChange={(e) => set('multiplier', Number(e.target.value) || 1)}
-                />
-              </label>
-              <label className="field">
-                <span>Spread Calculation</span>
-                <select
-                  value={form.spread_type}
-                  onChange={(e) => set('spread_type', e.target.value as 'Divide' | 'Subtract')}
-                >
-                  <option value="Divide">Divide</option>
-                  <option value="Subtract">Subtract</option>
-                </select>
-              </label>
-            </div>
-          </div>
-
-          {!pairOnly && (
-            <>
-          <div className="settings-section">
-            <div className="section-title">2. Полосы Боллинджера (общие для всех ТФ)</div>
+            <div className="section-title">1. Полосы Боллинджера (общие для всех ТФ)</div>
             <div className="bb-row">
               <label className="checkbox-inline">
                 <input type="checkbox" checked={form.line1} onChange={(e) => set('line1', e.target.checked)} />
@@ -181,7 +180,7 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, pairOnly = false, onC
           </div>
 
           <div className="settings-section">
-            <div className="section-title">3. Таймфреймы (свечи, сигнал и средние)</div>
+            <div className="section-title">2. Таймфреймы (свечи, сигнал и средние)</div>
             <div className="bb-row">
               <label className="checkbox-inline">
                 <input type="checkbox" checked={form.show1} onChange={(e) => set('show1', e.target.checked)} />
@@ -230,7 +229,7 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, pairOnly = false, onC
           </div>
 
           <div className="settings-section">
-            <div className="section-title">4. Заливка фона и Telegram MTF-сигналы</div>
+            <div className="section-title">3. Заливка фона и Telegram MTF-сигналы</div>
             <div className="checks-row">
               <label className="checkbox-inline">
                 <input type="checkbox" checked={form.use_bg} onChange={(e) => set('use_bg', e.target.checked)} />
@@ -288,8 +287,6 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, pairOnly = false, onC
               </label>
             </div>
           </div>
-            </>
-          )}
             </>
           )}
 

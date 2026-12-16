@@ -73,6 +73,8 @@ class SpreadConfig:
     op2: int = 50
     op3: int = 100
 
+    mtf_enabled: bool = True
+    mtf_visible: bool = True
     mtf_alerts_enabled: bool = False
     mtf_alert_lvl1: bool = True
     mtf_alert_lvl2: bool = True
@@ -81,7 +83,7 @@ class SpreadConfig:
     funding_alerts_enabled: bool = False
 
     def is_mtf_level_enabled(self, level: int) -> bool:
-        if not self.mtf_alerts_enabled:
+        if not self.mtf_enabled or not self.mtf_alerts_enabled:
             return False
         if level == 1:
             return bool(self.mtf_alert_lvl1)
@@ -94,7 +96,8 @@ class SpreadConfig:
     @property
     def has_any_mtf_alert_enabled(self) -> bool:
         return bool(
-            self.mtf_alerts_enabled
+            self.mtf_enabled
+            and self.mtf_alerts_enabled
             and (self.mtf_alert_lvl1 or self.mtf_alert_lvl2 or self.mtf_alert_lvl3)
         )
 
@@ -506,75 +509,83 @@ def compute_spread_snapshot(
             s_high = max(qb.entry_high, qb.exit_high, s_open, s_close)
             s_low = min(qb.entry_low, qb.exit_low, s_open, s_close)
 
-        m11, s11 = st11.step(idx, ts, s_close, prev_close, cfg.show1, cfg.base_tf_sec)
-        m12, s12 = st12.step(idx, ts, s_close, prev_close, cfg.show1, cfg.base_tf_sec)
-        m13, s13 = st13.step(idx, ts, s_close, prev_close, cfg.show1, cfg.base_tf_sec)
+        if cfg.mtf_enabled:
+            m11, s11 = st11.step(idx, ts, s_close, prev_close, cfg.show1, cfg.base_tf_sec)
+            m12, s12 = st12.step(idx, ts, s_close, prev_close, cfg.show1, cfg.base_tf_sec)
+            m13, s13 = st13.step(idx, ts, s_close, prev_close, cfg.show1, cfg.base_tf_sec)
 
-        m21, s21 = st21.step(idx, ts, s_close, prev_close, cfg.show2, cfg.base_tf_sec)
-        m22, s22 = st22.step(idx, ts, s_close, prev_close, cfg.show2, cfg.base_tf_sec)
-        m23, s23 = st23.step(idx, ts, s_close, prev_close, cfg.show2, cfg.base_tf_sec)
+            m21, s21 = st21.step(idx, ts, s_close, prev_close, cfg.show2, cfg.base_tf_sec)
+            m22, s22 = st22.step(idx, ts, s_close, prev_close, cfg.show2, cfg.base_tf_sec)
+            m23, s23 = st23.step(idx, ts, s_close, prev_close, cfg.show2, cfg.base_tf_sec)
 
-        m31, s31 = st31.step(idx, ts, s_close, prev_close, cfg.show3, cfg.base_tf_sec)
-        m32, s32 = st32.step(idx, ts, s_close, prev_close, cfg.show3, cfg.base_tf_sec)
-        m33, s33 = st33.step(idx, ts, s_close, prev_close, cfg.show3, cfg.base_tf_sec)
+            m31, s31 = st31.step(idx, ts, s_close, prev_close, cfg.show3, cfg.base_tf_sec)
+            m32, s32 = st32.step(idx, ts, s_close, prev_close, cfg.show3, cfg.base_tf_sec)
+            m33, s33 = st33.step(idx, ts, s_close, prev_close, cfg.show3, cfg.base_tf_sec)
 
-        a1, lu1, ld1 = _f_levels(s_close, m11, s11, m12, s12, m13, s13, cfg.mult1, cfg.mult2, cfg.mult3, cfg.show1)
-        a2, lu2, ld2 = _f_levels(s_close, m21, s21, m22, s22, m23, s23, cfg.mult1, cfg.mult2, cfg.mult3, cfg.show2)
-        a3, lu3, ld3 = _f_levels(s_close, m31, s31, m32, s32, m33, s33, cfg.mult1, cfg.mult2, cfg.mult3, cfg.show3)
+            a1, lu1, ld1 = _f_levels(s_close, m11, s11, m12, s12, m13, s13, cfg.mult1, cfg.mult2, cfg.mult3, cfg.show1)
+            a2, lu2, ld2 = _f_levels(s_close, m21, s21, m22, s22, m23, s23, cfg.mult1, cfg.mult2, cfg.mult3, cfg.show2)
+            a3, lu3, ld3 = _f_levels(s_close, m31, s31, m32, s32, m33, s33, cfg.mult1, cfg.mult2, cfg.mult3, cfg.show3)
 
-        z1 = (s_close - m11) / s11 if (a1 and m11 is not None and s11 and s11 > 0) else None
-        z2 = (s_close - m21) / s21 if (a2 and m21 is not None and s21 and s21 > 0) else None
-        z3 = (s_close - m31) / s31 if (a3 and m31 is not None and s31 and s31 > 0) else None
+            z1 = (s_close - m11) / s11 if (a1 and m11 is not None and s11 and s11 > 0) else None
+            z2 = (s_close - m21) / s21 if (a2 and m21 is not None and s21 and s21 > 0) else None
+            z3 = (s_close - m31) / s31 if (a3 and m31 is not None and s31 and s31 > 0) else None
 
-        act_cnt = (1 if a1 else 0) + (1 if a2 else 0) + (1 if a3 else 0)
-        all_up = min(lu1 if a1 else 3, lu2 if a2 else 3, lu3 if a3 else 3) if act_cnt > 0 else 0
-        all_dn = min(ld1 if a1 else 3, ld2 if a2 else 3, ld3 if a3 else 3) if act_cnt > 0 else 0
+            act_cnt = (1 if a1 else 0) + (1 if a2 else 0) + (1 if a3 else 0)
+            all_up = min(lu1 if a1 else 3, lu2 if a2 else 3, lu3 if a3 else 3) if act_cnt > 0 else 0
+            all_dn = min(ld1 if a1 else 3, ld2 if a2 else 3, ld3 if a3 else 3) if act_cnt > 0 else 0
 
-        # Alert condition transitions (lines 215-220)
-        bar_transitions: list[dict[str, Any]] = []
-        for lvl in (1, 2, 3):
-            if all_up >= lvl and prev_all_up < lvl:
-                bar_transitions.append({"direction": "up", "level": lvl})
-            if all_dn >= lvl and prev_all_dn < lvl:
-                bar_transitions.append({"direction": "down", "level": lvl})
-        if idx == len(aligned) - 1:
-            last_transitions = bar_transitions
-        if idx == len(aligned) - 2:
-            closed_transitions = bar_transitions
-            closed_bar_time = ts
-            closed_price = round(s_close, 5)
+            # Alert condition transitions (lines 215-220)
+            bar_transitions: list[dict[str, Any]] = []
+            for lvl in (1, 2, 3):
+                if all_up >= lvl and prev_all_up < lvl:
+                    bar_transitions.append({"direction": "up", "level": lvl})
+                if all_dn >= lvl and prev_all_dn < lvl:
+                    bar_transitions.append({"direction": "down", "level": lvl})
+            if idx == len(aligned) - 1:
+                last_transitions = bar_transitions
+            if idx == len(aligned) - 2:
+                closed_transitions = bar_transitions
+                closed_bar_time = ts
+                closed_price = round(s_close, 5)
 
-        prev_all_up = all_up
-        prev_all_dn = all_dn
+            prev_all_up = all_up
+            prev_all_dn = all_dn
+
+            # HTF candle aggregation (lines 141-177)
+            for tf_idx, tf_sec, tf_show in htf_specs:
+                if tf_show and tf_sec > cfg.base_tf_sec:
+                    t_start = moscow_bucket_start(ts, tf_sec)
+                    t_end = t_start + tf_sec - cfg.base_tf_sec
+                    b_key = (tf_idx, t_start)
+                    existing = htf_buckets.get(b_key)
+                    if existing is None:
+                        htf_buckets[b_key] = {
+                            "tfIndex": tf_idx,
+                            "tStart": t_start,
+                            "tEnd": max(t_start, t_end),
+                            "open": round(s_open, 5),
+                            "high": round(s_high, 5),
+                            "low": round(s_low, 5),
+                            "close": round(s_close, 5),
+                            "isUp": s_close >= s_open,
+                        }
+                    else:
+                        existing["high"] = round(max(existing["high"], s_high), 5)
+                        existing["low"] = round(min(existing["low"], s_low), 5)
+                        existing["close"] = round(s_close, 5)
+                        existing["isUp"] = existing["close"] >= existing["open"]
+
+            m_a, s_a = main_w1.push_and_stats(s_close)
+            m_b, s_b = main_w2.push_and_stats(s_close)
+            m_c, s_c = main_w3.push_and_stats(s_close)
+        else:
+            m11 = m21 = m31 = m_a = s_a = m_b = s_b = m_c = s_c = None
+            a1 = a2 = a3 = False
+            lu1 = ld1 = lu2 = ld2 = lu3 = ld3 = 0
+            z1 = z2 = z3 = None
+            all_up = all_dn = 0
+
         prev_close = s_close
-
-        # HTF candle aggregation (lines 141-177)
-        for tf_idx, tf_sec, tf_show in htf_specs:
-            if tf_show and tf_sec > cfg.base_tf_sec:
-                t_start = moscow_bucket_start(ts, tf_sec)
-                t_end = t_start + tf_sec - cfg.base_tf_sec
-                b_key = (tf_idx, t_start)
-                existing = htf_buckets.get(b_key)
-                if existing is None:
-                    htf_buckets[b_key] = {
-                        "tfIndex": tf_idx,
-                        "tStart": t_start,
-                        "tEnd": max(t_start, t_end),
-                        "open": round(s_open, 5),
-                        "high": round(s_high, 5),
-                        "low": round(s_low, 5),
-                        "close": round(s_close, 5),
-                        "isUp": s_close >= s_open,
-                    }
-                else:
-                    existing["high"] = round(max(existing["high"], s_high), 5)
-                    existing["low"] = round(min(existing["low"], s_low), 5)
-                    existing["close"] = round(s_close, 5)
-                    existing["isUp"] = existing["close"] >= existing["open"]
-
-        m_a, s_a = main_w1.push_and_stats(s_close)
-        m_b, s_b = main_w2.push_and_stats(s_close)
-        m_c, s_c = main_w3.push_and_stats(s_close)
 
         if qb is not None:
             candle_item: dict[str, Any] = {
@@ -606,51 +617,52 @@ def compute_spread_snapshot(
         candles_out.append(candle_item)
         last_candle = candle_item
 
-        if cfg.show_main and cfg.line1 and m_a is not None and s_a is not None:
-            bb_u1.append({"time": ts, "value": round(m_a + cfg.mult1 * s_a, 5)})
-            bb_l1.append({"time": ts, "value": round(m_a - cfg.mult1 * s_a, 5)})
-        if cfg.show_main and cfg.line2 and m_b is not None and s_b is not None:
-            bb_u2.append({"time": ts, "value": round(m_b + cfg.mult2 * s_b, 5)})
-            bb_l2.append({"time": ts, "value": round(m_b - cfg.mult2 * s_b, 5)})
-        if cfg.show_main and cfg.line3 and m_c is not None and s_c is not None:
-            bb_u3.append({"time": ts, "value": round(m_c + cfg.mult3 * s_c, 5)})
-            bb_l3.append({"time": ts, "value": round(m_c - cfg.mult3 * s_c, 5)})
-        if cfg.show_main and cfg.show_mid and m_a is not None:
-            bb_mid.append({"time": ts, "value": round(m_a, 5)})
+        if cfg.mtf_enabled:
+            if cfg.show_main and cfg.line1 and m_a is not None and s_a is not None:
+                bb_u1.append({"time": ts, "value": round(m_a + cfg.mult1 * s_a, 5)})
+                bb_l1.append({"time": ts, "value": round(m_a - cfg.mult1 * s_a, 5)})
+            if cfg.show_main and cfg.line2 and m_b is not None and s_b is not None:
+                bb_u2.append({"time": ts, "value": round(m_b + cfg.mult2 * s_b, 5)})
+                bb_l2.append({"time": ts, "value": round(m_b - cfg.mult2 * s_b, 5)})
+            if cfg.show_main and cfg.line3 and m_c is not None and s_c is not None:
+                bb_u3.append({"time": ts, "value": round(m_c + cfg.mult3 * s_c, 5)})
+                bb_l3.append({"time": ts, "value": round(m_c - cfg.mult3 * s_c, 5)})
+            if cfg.show_main and cfg.show_mid and m_a is not None:
+                bb_mid.append({"time": ts, "value": round(m_a, 5)})
 
-        if cfg.bb_t1 and cfg.show_mid and m11 is not None:
-            htf_b1.append({"time": ts, "value": round(m11, 5)})
-        if cfg.bb_t2 and cfg.show_mid and m21 is not None:
-            htf_b2.append({"time": ts, "value": round(m21, 5)})
-        if cfg.bb_t3 and cfg.show_mid and m31 is not None:
-            htf_b3.append({"time": ts, "value": round(m31, 5)})
+            if cfg.bb_t1 and cfg.show_mid and m11 is not None:
+                htf_b1.append({"time": ts, "value": round(m11, 5)})
+            if cfg.bb_t2 and cfg.show_mid and m21 is not None:
+                htf_b2.append({"time": ts, "value": round(m21, 5)})
+            if cfg.bb_t3 and cfg.show_mid and m31 is not None:
+                htf_b3.append({"time": ts, "value": round(m31, 5)})
 
-        if cfg.use_bg and (all_up > 0 or all_dn > 0):
-            lvl = all_up if all_up > 0 else all_dn
-            opacity_pct = cfg.op3 if lvl >= 3 else (cfg.op2 if lvl == 2 else cfg.op1)
-            if opacity_pct > 0:
-                bg_signals.append(
-                    {
-                        "time": ts,
-                        "direction": "up" if all_up > 0 else "down",
-                        "level": lvl,
-                        "opacity": round(opacity_pct / 100.0, 2),
-                    }
-                )
+            if cfg.use_bg and (all_up > 0 or all_dn > 0):
+                lvl = all_up if all_up > 0 else all_dn
+                opacity_pct = cfg.op3 if lvl >= 3 else (cfg.op2 if lvl == 2 else cfg.op1)
+                if opacity_pct > 0:
+                    bg_signals.append(
+                        {
+                            "time": ts,
+                            "direction": "up" if all_up > 0 else "down",
+                            "level": lvl,
+                            "opacity": round(opacity_pct / 100.0, 2),
+                        }
+                    )
 
-        if idx == len(aligned) - 1:
-            last_table = {
-                "rows": [
-                    {"tf": _tf_label(cfg.tf1_sec), "show": cfg.show1, "active": a1, "up": lu1, "down": ld1, "z": round(z1, 2) if z1 is not None else None},
-                    {"tf": _tf_label(cfg.tf2_sec), "show": cfg.show2, "active": a2, "up": lu2, "down": ld2, "z": round(z2, 2) if z2 is not None else None},
-                    {"tf": _tf_label(cfg.tf3_sec), "show": cfg.show3, "active": a3, "up": lu3, "down": ld3, "z": round(z3, 2) if z3 is not None else None},
-                ],
-                "allUp": all_up,
-                "allDn": all_dn,
-                "spreadType": cfg.spread_type,
-                "instrument1": cfg.instrument1,
-                "instrument2": cfg.instrument2,
-            }
+            if idx == len(aligned) - 1:
+                last_table = {
+                    "rows": [
+                        {"tf": _tf_label(cfg.tf1_sec), "show": cfg.show1, "active": a1, "up": lu1, "down": ld1, "z": round(z1, 2) if z1 is not None else None},
+                        {"tf": _tf_label(cfg.tf2_sec), "show": cfg.show2, "active": a2, "up": lu2, "down": ld2, "z": round(z2, 2) if z2 is not None else None},
+                        {"tf": _tf_label(cfg.tf3_sec), "show": cfg.show3, "active": a3, "up": lu3, "down": ld3, "z": round(z3, 2) if z3 is not None else None},
+                    ],
+                    "allUp": all_up,
+                    "allDn": all_dn,
+                    "spreadType": cfg.spread_type,
+                    "instrument1": cfg.instrument1,
+                    "instrument2": cfg.instrument2,
+                }
 
     if len(candles_out) > max_output_bars:
         min_ts = candles_out[-max_output_bars]["time"]

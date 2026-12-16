@@ -13,11 +13,17 @@ import {
 } from 'lightweight-charts';
 import {
   Bell,
+  Check,
+  ChevronDown,
+  Eye,
+  EyeOff,
   GripVertical,
+  Layers,
   Maximize2,
   Minimize2,
   Scale,
   Settings,
+  Star,
   X,
 } from 'lucide-react';
 import {
@@ -47,6 +53,7 @@ import { SessionBreaksPrimitive } from '../primitives/SessionBreaksPrimitive';
 import { SignalBgPrimitive } from '../primitives/SignalBgPrimitive';
 import { AlertStyleModal } from './AlertStyleModal';
 import { DrawingStyleModal } from './DrawingStyleModal';
+import { INDICATOR_CATALOG } from '../indicators';
 import { getAlertPreset, getDrawingPreset } from '../toolPresets';
 import {
   calcPositionForLots1,
@@ -79,8 +86,13 @@ interface Props {
   onToggleMaximize?: (paneId: string) => void;
   onQuickEditPair: (pane: PaneInfo) => void;
   onOpenSettings: (pane: PaneInfo) => void;
+  onOpenMtfSettings: (pane: PaneInfo) => void;
   onDeletePane: (paneId: string) => void;
   onChangeTf: (paneId: string, baseTfSec: number) => void;
+  pinnedTfs: number[];
+  onTogglePinTf: (sec: number) => void;
+  onToggleMtf: (paneId: string, enabled: boolean) => void;
+  onToggleMtfVisible: (paneId: string, visible: boolean) => void;
   onToggleBidAsk: (paneId: string, showBidAsk: boolean) => void;
   onToggleFundingAlert: (paneId: string, enabled: boolean) => void;
   onLoadMoreHistory: (paneId: string, beforeTs: number) => Promise<boolean>;
@@ -329,8 +341,13 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   onToggleMaximize,
   onQuickEditPair,
   onOpenSettings,
+  onOpenMtfSettings,
   onDeletePane,
   onChangeTf,
+  pinnedTfs,
+  onTogglePinTf,
+  onToggleMtf,
+  onToggleMtfVisible,
   onToggleBidAsk,
   onToggleFundingAlert,
   onLoadMoreHistory,
@@ -382,6 +399,10 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
 
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [showAlertList, setShowAlertList] = useState(false);
+  const [tfMenuOpen, setTfMenuOpen] = useState(false);
+  const [indMenuOpen, setIndMenuOpen] = useState(false);
+  const tfMenuRef = useRef<HTMLDivElement | null>(null);
+  const indMenuRef = useRef<HTMLDivElement | null>(null);
   const [ruler, setRuler] = useState<RulerState | null>(null);
   const posBarStorageKey = `spread_mtf_pos_bar_${pane.id}`;
   const [showPosBar, setShowPosBar] = useState<boolean>(() => {
@@ -443,8 +464,35 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   const cfg: SpreadConfig = pane.config;
   const isSingle = cfg.mode === 'single';
   const isLight = theme === 'light';
+  const mtfEnabled = !isSingle && (cfg.mtf_enabled ?? true);
+  const showMtfVisuals = mtfEnabled && (cfg.mtf_visible ?? true);
   const cfgRef = useRef<SpreadConfig>(cfg);
   cfgRef.current = cfg;
+
+  useEffect(() => {
+    if (!tfMenuOpen && !indMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (tfMenuOpen && tfMenuRef.current && !tfMenuRef.current.contains(target)) {
+        setTfMenuOpen(false);
+      }
+      if (indMenuOpen && indMenuRef.current && !indMenuRef.current.contains(target)) {
+        setIndMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTfMenuOpen(false);
+        setIndMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [tfMenuOpen, indMenuOpen]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -1829,22 +1877,24 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
 
   // Apply BB / HTF line visibility & colors only when config changes (avoid per-tick applyOptions churn)
   useEffect(() => {
-    const showSpreadOverlays = cfg.mode !== 'single';
+    const showMtfLines = cfg.mode !== 'single' && (cfg.mtf_enabled ?? true) && (cfg.mtf_visible ?? true);
     const bb = bbRefs.current;
-    bb.u1?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line1 });
-    bb.l1?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line1 });
-    bb.u2?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line2 });
-    bb.l2?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line2 });
-    bb.u3?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line3 });
-    bb.l3?.applyOptions({ color: cfg.main_col, visible: showSpreadOverlays && cfg.show_main && cfg.line3 });
-    bb.mid?.applyOptions({ visible: showSpreadOverlays && cfg.show_main && cfg.show_mid });
+    bb.u1?.applyOptions({ color: cfg.main_col, visible: showMtfLines && cfg.show_main && cfg.line1 });
+    bb.l1?.applyOptions({ color: cfg.main_col, visible: showMtfLines && cfg.show_main && cfg.line1 });
+    bb.u2?.applyOptions({ color: cfg.main_col, visible: showMtfLines && cfg.show_main && cfg.line2 });
+    bb.l2?.applyOptions({ color: cfg.main_col, visible: showMtfLines && cfg.show_main && cfg.line2 });
+    bb.u3?.applyOptions({ color: cfg.main_col, visible: showMtfLines && cfg.show_main && cfg.line3 });
+    bb.l3?.applyOptions({ color: cfg.main_col, visible: showMtfLines && cfg.show_main && cfg.line3 });
+    bb.mid?.applyOptions({ visible: showMtfLines && cfg.show_main && cfg.show_mid });
 
     const hb = htfBasisRefs.current;
-    hb.tf1?.applyOptions({ color: cfg.bcol1, visible: showSpreadOverlays && cfg.bb_t1 && cfg.show_mid });
-    hb.tf2?.applyOptions({ color: cfg.bcol2, visible: showSpreadOverlays && cfg.bb_t2 && cfg.show_mid });
-    hb.tf3?.applyOptions({ color: cfg.bcol3, visible: showSpreadOverlays && cfg.bb_t3 && cfg.show_mid });
+    hb.tf1?.applyOptions({ color: cfg.bcol1, visible: showMtfLines && cfg.bb_t1 && cfg.show_mid });
+    hb.tf2?.applyOptions({ color: cfg.bcol2, visible: showMtfLines && cfg.bb_t2 && cfg.show_mid });
+    hb.tf3?.applyOptions({ color: cfg.bcol3, visible: showMtfLines && cfg.bb_t3 && cfg.show_mid });
   }, [
     cfg.mode,
+    cfg.mtf_enabled,
+    cfg.mtf_visible,
     cfg.main_col,
     cfg.show_main,
     cfg.line1,
@@ -1921,10 +1971,11 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
 
     candlesRef.current = snapshot.candles.slice();
     const showSpreadOverlays = cfg.mode !== 'single';
-    bgSignalsRef.current = showSpreadOverlays ? snapshot.bgSignals.slice() : [];
-    htfCandlesRef.current = showSpreadOverlays ? snapshot.htfCandles.slice() : [];
+    const showMtf = showSpreadOverlays && (cfg.mtf_enabled ?? true) && (cfg.mtf_visible ?? true);
+    bgSignalsRef.current = showMtf ? snapshot.bgSignals.slice() : [];
+    htfCandlesRef.current = showMtf ? snapshot.htfCandles.slice() : [];
     fundingRef.current = snapshot.funding ? snapshot.funding.slice() : [];
-    const sig = `${cfg.mode}|${cfg.instrument1}|${cfg.instrument2}|${cfg.base_tf_sec}|${cfg.spread_type}|${cfg.multiplier}|${cfg.show_bid_ask ?? true}|${cfg.len1}|${cfg.len2}|${cfg.len3}|${cfg.mult1}|${cfg.mult2}|${cfg.mult3}|${cfg.tf1_sec}|${cfg.tf2_sec}|${cfg.tf3_sec}|${cfg.show1}|${cfg.show2}|${cfg.show3}|${cfg.line1}|${cfg.line2}|${cfg.line3}|${cfg.show_main}|${cfg.show_mid}|${cfg.bb_t1}|${cfg.bb_t2}|${cfg.bb_t3}|${snapshot._syncSeq ?? 0}`;
+    const sig = `${cfg.mode}|${cfg.mtf_enabled ?? true}|${cfg.mtf_visible ?? true}|${cfg.instrument1}|${cfg.instrument2}|${cfg.base_tf_sec}|${cfg.spread_type}|${cfg.multiplier}|${cfg.show_bid_ask ?? true}|${cfg.len1}|${cfg.len2}|${cfg.len3}|${cfg.mult1}|${cfg.mult2}|${cfg.mult3}|${cfg.tf1_sec}|${cfg.tf2_sec}|${cfg.tf3_sec}|${cfg.show1}|${cfg.show2}|${cfg.show3}|${cfg.line1}|${cfg.line2}|${cfg.line3}|${cfg.show_main}|${cfg.show_mid}|${cfg.bb_t1}|${cfg.bb_t2}|${cfg.bb_t3}|${snapshot._syncSeq ?? 0}`;
 
     const bb = bbRefs.current;
     const hb = htfBasisRefs.current;
@@ -1946,7 +1997,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     if (canIncremental && lastCandle && firstCandle) {
       series.update(toMainCandleData(lastCandle));
 
-      if (showSpreadOverlays) {
+      if (showMtf) {
         const updateLastLine = (line: ISeriesApi<'Line'> | undefined, pts: Array<{ time: number; value: number }>) => {
           if (!line || pts.length === 0) return;
           const pt = pts[pts.length - 1];
@@ -1984,17 +2035,17 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
       const toLineData = (pts: Array<{ time: number; value: number }>): LineData<Time>[] =>
         pts.map((p) => ({ time: p.time as Time, value: p.value }));
 
-      bb.u1?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.u1) : []);
-      bb.l1?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.l1) : []);
-      bb.u2?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.u2) : []);
-      bb.l2?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.l2) : []);
-      bb.u3?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.u3) : []);
-      bb.l3?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.l3) : []);
-      bb.mid?.setData(showSpreadOverlays ? toLineData(snapshot.bbMain.mid) : []);
+      bb.u1?.setData(showMtf ? toLineData(snapshot.bbMain.u1) : []);
+      bb.l1?.setData(showMtf ? toLineData(snapshot.bbMain.l1) : []);
+      bb.u2?.setData(showMtf ? toLineData(snapshot.bbMain.u2) : []);
+      bb.l2?.setData(showMtf ? toLineData(snapshot.bbMain.l2) : []);
+      bb.u3?.setData(showMtf ? toLineData(snapshot.bbMain.u3) : []);
+      bb.l3?.setData(showMtf ? toLineData(snapshot.bbMain.l3) : []);
+      bb.mid?.setData(showMtf ? toLineData(snapshot.bbMain.mid) : []);
 
-      hb.tf1?.setData(showSpreadOverlays ? toLineData(snapshot.htfBasis.tf1) : []);
-      hb.tf2?.setData(showSpreadOverlays ? toLineData(snapshot.htfBasis.tf2) : []);
-      hb.tf3?.setData(showSpreadOverlays ? toLineData(snapshot.htfBasis.tf3) : []);
+      hb.tf1?.setData(showMtf ? toLineData(snapshot.htfBasis.tf1) : []);
+      hb.tf2?.setData(showMtf ? toLineData(snapshot.htfBasis.tf2) : []);
+      hb.tf3?.setData(showMtf ? toLineData(snapshot.htfBasis.tf3) : []);
 
       if (lastCandle && firstCandle) {
         lastRenderedRef.current = {
@@ -2061,7 +2112,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     const lastTs = lastCandle ? lastCandle.time : 0;
     const bgSignalsList = bgSignalsRef.current;
     const lastBg = bgSignalsList.length > 0 ? bgSignalsList[bgSignalsList.length - 1] : null;
-    const bgSig = `${showSpreadOverlays}|${bgSignalsList.length}|${lastBg ? `${lastBg.time}:${lastBg.direction}:${lastBg.level}:${lastBg.opacity}` : ''}|${cfg.use_bg}|${cfg.up_col}|${cfg.dn_col}|${cfg.op1}|${cfg.op2}|${cfg.op3}`;
+    const bgSig = `${showMtf}|${bgSignalsList.length}|${lastBg ? `${lastBg.time}:${lastBg.direction}:${lastBg.level}:${lastBg.opacity}` : ''}|${cfg.use_bg}|${cfg.up_col}|${cfg.dn_col}|${cfg.op1}|${cfg.op2}|${cfg.op3}`;
     if (lastBgSigRef.current !== bgSig) {
       bgPrimitiveRef.current?.setData(bgSignalsList, cfg);
       lastBgSigRef.current = bgSig;
@@ -2077,7 +2128,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
 
     const htfList = htfCandlesRef.current;
     const htfTail = htfList.slice(-3).map((h) => `${h.tfIndex}:${h.tStart}:${h.high}:${h.low}:${h.close}`).join('|');
-    const htfSig = `${showSpreadOverlays}|${htfList.length}|${htfTail}|${cfg.show1}|${cfg.show2}|${cfg.show3}|${cfg.up1}|${cfg.dn1}|${cfg.up2}|${cfg.dn2}|${cfg.up3}|${cfg.dn3}`;
+    const htfSig = `${showMtf}|${htfList.length}|${htfTail}|${cfg.show1}|${cfg.show2}|${cfg.show3}|${cfg.up1}|${cfg.dn1}|${cfg.up2}|${cfg.dn2}|${cfg.up3}|${cfg.dn3}`;
     if (lastHtfSigRef.current !== htfSig) {
       htfPrimitiveRef.current?.setData(htfList, cfg);
       lastHtfSigRef.current = htfSig;
@@ -2102,6 +2153,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
 
       const curCfg = cfgRef.current;
       const showSpreadOverlays = curCfg.mode !== 'single';
+      const showMtf = showSpreadOverlays && (curCfg.mtf_enabled ?? true) && (curCfg.mtf_visible ?? true);
       const candles = candlesRef.current;
       const lastC = candles.length > 0 ? candles[candles.length - 1] : null;
       if (lastC && lastC.time === tick.candle.time) {
@@ -2124,21 +2176,23 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
       };
 
       if (showSpreadOverlays) {
-        const bb = bbRefs.current;
-        const hb = htfBasisRefs.current;
-        const updateLinePt = (line: ISeriesApi<'Line'> | undefined, pt: { time: number; value: number } | undefined) => {
-          if (line && pt) line.update({ time: pt.time as Time, value: pt.value });
-        };
-        updateLinePt(bb.u1, tick.bbMain.u1);
-        updateLinePt(bb.l1, tick.bbMain.l1);
-        updateLinePt(bb.u2, tick.bbMain.u2);
-        updateLinePt(bb.l2, tick.bbMain.l2);
-        updateLinePt(bb.u3, tick.bbMain.u3);
-        updateLinePt(bb.l3, tick.bbMain.l3);
-        updateLinePt(bb.mid, tick.bbMain.mid);
-        updateLinePt(hb.tf1, tick.htfBasis.tf1);
-        updateLinePt(hb.tf2, tick.htfBasis.tf2);
-        updateLinePt(hb.tf3, tick.htfBasis.tf3);
+        if (showMtf) {
+          const bb = bbRefs.current;
+          const hb = htfBasisRefs.current;
+          const updateLinePt = (line: ISeriesApi<'Line'> | undefined, pt: { time: number; value: number } | undefined) => {
+            if (line && pt) line.update({ time: pt.time as Time, value: pt.value });
+          };
+          updateLinePt(bb.u1, tick.bbMain.u1);
+          updateLinePt(bb.l1, tick.bbMain.l1);
+          updateLinePt(bb.u2, tick.bbMain.u2);
+          updateLinePt(bb.l2, tick.bbMain.l2);
+          updateLinePt(bb.u3, tick.bbMain.u3);
+          updateLinePt(bb.l3, tick.bbMain.l3);
+          updateLinePt(bb.mid, tick.bbMain.mid);
+          updateLinePt(hb.tf1, tick.htfBasis.tf1);
+          updateLinePt(hb.tf2, tick.htfBasis.tf2);
+          updateLinePt(hb.tf3, tick.htfBasis.tf3);
+        }
 
         if (exitSeries && tick.exitCandle) {
           const prevExitTime = lastExitTimeRef.current;
@@ -2169,49 +2223,51 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
           syncBidAskLines(series, tick.bidAsk ?? null);
         }
 
-        const bgList = bgSignalsRef.current;
-        if (tick.bgSignal) {
-          const lastBg = bgList.length > 0 ? bgList[bgList.length - 1] : null;
-          if (lastBg && lastBg.time === tick.bgSignal.time) {
-            bgList[bgList.length - 1] = tick.bgSignal;
-          } else if (!lastBg || tick.bgSignal.time > lastBg.time) {
-            bgList.push(tick.bgSignal);
-            if (bgList.length > 2600 && prevRendered.count <= 2100) {
-              bgList.splice(0, bgList.length - 2000);
+        if (showMtf) {
+          const bgList = bgSignalsRef.current;
+          if (tick.bgSignal) {
+            const lastBg = bgList.length > 0 ? bgList[bgList.length - 1] : null;
+            if (lastBg && lastBg.time === tick.bgSignal.time) {
+              bgList[bgList.length - 1] = tick.bgSignal;
+            } else if (!lastBg || tick.bgSignal.time > lastBg.time) {
+              bgList.push(tick.bgSignal);
+              if (bgList.length > 2600 && prevRendered.count <= 2100) {
+                bgList.splice(0, bgList.length - 2000);
+              }
             }
+          } else if (bgList.length > 0 && bgList[bgList.length - 1].time === tick.candle.time) {
+            bgList.pop();
           }
-        } else if (bgList.length > 0 && bgList[bgList.length - 1].time === tick.candle.time) {
-          bgList.pop();
-        }
-        const curLastBg = bgList.length > 0 ? bgList[bgList.length - 1] : null;
-        const bgSig = `${showSpreadOverlays}|${bgList.length}|${curLastBg ? `${curLastBg.time}:${curLastBg.direction}:${curLastBg.level}:${curLastBg.opacity}` : ''}|${curCfg.use_bg}|${curCfg.up_col}|${curCfg.dn_col}|${curCfg.op1}|${curCfg.op2}|${curCfg.op3}`;
-        if (lastBgSigRef.current !== bgSig) {
-          bgPrimitiveRef.current?.setData(bgList, curCfg);
-          lastBgSigRef.current = bgSig;
-        }
+          const curLastBg = bgList.length > 0 ? bgList[bgList.length - 1] : null;
+          const bgSig = `${showMtf}|${bgList.length}|${curLastBg ? `${curLastBg.time}:${curLastBg.direction}:${curLastBg.level}:${curLastBg.opacity}` : ''}|${curCfg.use_bg}|${curCfg.up_col}|${curCfg.dn_col}|${curCfg.op1}|${curCfg.op2}|${curCfg.op3}`;
+          if (lastBgSigRef.current !== bgSig) {
+            bgPrimitiveRef.current?.setData(bgList, curCfg);
+            lastBgSigRef.current = bgSig;
+          }
 
-        const htfList = htfCandlesRef.current;
-        for (const hc of tick.htfCandles) {
-          let foundIdx = -1;
-          for (let i = htfList.length - 1; i >= 0; i--) {
-            if (htfList[i].tfIndex === hc.tfIndex && htfList[i].tStart === hc.tStart) {
-              foundIdx = i;
-              break;
+          const htfList = htfCandlesRef.current;
+          for (const hc of tick.htfCandles) {
+            let foundIdx = -1;
+            for (let i = htfList.length - 1; i >= 0; i--) {
+              if (htfList[i].tfIndex === hc.tfIndex && htfList[i].tStart === hc.tStart) {
+                foundIdx = i;
+                break;
+              }
             }
+            if (foundIdx >= 0) htfList[foundIdx] = hc;
+            else htfList.push(hc);
           }
-          if (foundIdx >= 0) htfList[foundIdx] = hc;
-          else htfList.push(hc);
-        }
-        if (htfList.length > 400 && candles.length > 0) {
-          const minT = candles[0].time;
-          htfCandlesRef.current = htfList.filter((h) => h.tEnd >= minT);
-        }
-        const curHtf = htfCandlesRef.current;
-        const htfTail = curHtf.slice(-3).map((h) => `${h.tfIndex}:${h.tStart}:${h.high}:${h.low}:${h.close}`).join('|');
-        const htfSig = `${showSpreadOverlays}|${curHtf.length}|${htfTail}|${curCfg.show1}|${curCfg.show2}|${curCfg.show3}|${curCfg.up1}|${curCfg.dn1}|${curCfg.up2}|${curCfg.dn2}|${curCfg.up3}|${curCfg.dn3}`;
-        if (lastHtfSigRef.current !== htfSig) {
-          htfPrimitiveRef.current?.setData(curHtf, curCfg);
-          lastHtfSigRef.current = htfSig;
+          if (htfList.length > 400 && candles.length > 0) {
+            const minT = candles[0].time;
+            htfCandlesRef.current = htfList.filter((h) => h.tEnd >= minT);
+          }
+          const curHtf = htfCandlesRef.current;
+          const htfTail = curHtf.slice(-3).map((h) => `${h.tfIndex}:${h.tStart}:${h.high}:${h.low}:${h.close}`).join('|');
+          const htfSig = `${showMtf}|${curHtf.length}|${htfTail}|${curCfg.show1}|${curCfg.show2}|${curCfg.show3}|${curCfg.up1}|${curCfg.dn1}|${curCfg.up2}|${curCfg.dn2}|${curCfg.up3}|${curCfg.dn3}`;
+          if (lastHtfSigRef.current !== htfSig) {
+            htfPrimitiveRef.current?.setData(curHtf, curCfg);
+            lastHtfSigRef.current = htfSig;
+          }
         }
       }
 
@@ -2438,18 +2494,114 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
         </div>
 
         <div className="pane-actions">
-          <div className="tf-group">
-            {TF_BUTTONS.map((b) => (
+          <div className="tf-selector" ref={tfMenuRef}>
+            <div className="tf-group">
+              {TF_BUTTONS.filter((b) => pinnedTfs.includes(b.sec) || b.sec === cfg.base_tf_sec).map((b) => (
+                <button
+                  key={b.sec}
+                  type="button"
+                  className={`tf-btn ${cfg.base_tf_sec === b.sec ? 'active' : ''}`}
+                  onClick={() => onChangeTf(pane.id, b.sec)}
+                >
+                  {b.label}
+                </button>
+              ))}
               <button
-                key={b.sec}
                 type="button"
-                className={`tf-btn ${cfg.base_tf_sec === b.sec ? 'active' : ''}`}
-                onClick={() => onChangeTf(pane.id, b.sec)}
+                className={`tf-dropdown-trigger ${tfMenuOpen ? 'open' : ''}`}
+                onClick={() => {
+                  setTfMenuOpen((v) => !v);
+                  setIndMenuOpen(false);
+                }}
+                title="Все таймфреймы (нажмите ★ чтобы закрепить)"
+                aria-expanded={tfMenuOpen}
               >
-                {b.label}
+                <ChevronDown size={12} />
               </button>
-            ))}
+            </div>
+
+            {tfMenuOpen && (
+              <div className="tf-dropdown" role="menu">
+                {TF_BUTTONS.map((b) => {
+                  const isPinned = pinnedTfs.includes(b.sec);
+                  const isActive = cfg.base_tf_sec === b.sec;
+                  return (
+                    <div
+                      key={b.sec}
+                      className={`tf-dropdown-item ${isActive ? 'active' : ''}`}
+                      role="menuitem"
+                      onClick={() => {
+                        onChangeTf(pane.id, b.sec);
+                        setTfMenuOpen(false);
+                      }}
+                    >
+                      <span className="tf-dropdown-label">{b.label}</span>
+                      <button
+                        type="button"
+                        className={`tf-star-btn ${isPinned ? 'pinned' : ''}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onTogglePinTf(b.sec);
+                        }}
+                        title={isPinned ? 'Открепить таймфрейм' : 'Закрепить таймфрейм'}
+                        aria-label={isPinned ? `Открепить ${b.label}` : `Закрепить ${b.label}`}
+                      >
+                        <Star size={12} fill={isPinned ? 'currentColor' : 'none'} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
+
+          {!isSingle && (
+            <div className="ind-menu-wrap" ref={indMenuRef}>
+              <button
+                type="button"
+                className={`pane-icon-btn ind-trigger-btn ${mtfEnabled ? 'active' : ''}`}
+                onClick={() => {
+                  setIndMenuOpen((v) => !v);
+                  setTfMenuOpen(false);
+                }}
+                title="Индикаторы"
+                aria-expanded={indMenuOpen}
+              >
+                <Layers size={13} />
+                <span className="ind-trigger-label">Индикаторы</span>
+              </button>
+
+              {indMenuOpen && (
+                <div className="indicators-dropdown" role="menu">
+                  <div className="indicators-dropdown-title">Индикаторы</div>
+                  {INDICATOR_CATALOG.filter((item) => !item.spreadOnly || !isSingle).map((item) => {
+                    const active = item.id === 'mtf' ? mtfEnabled : false;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`indicator-catalog-item ${active ? 'active' : ''}`}
+                        onClick={() => {
+                          if (item.id === 'mtf') {
+                            onToggleMtf(pane.id, !mtfEnabled);
+                          }
+                          setIndMenuOpen(false);
+                        }}
+                      >
+                        <span className="indicator-catalog-info">
+                          <strong>{item.name}</strong>
+                          <small>{item.description}</small>
+                        </span>
+                        <span className="indicator-catalog-check">
+                          {active && <Check size={14} />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {!isSingle && (
             <button
@@ -2654,8 +2806,67 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
         />
           {renderRuler()}
 
-          {effectiveFunding && effectiveFunding.length > 0 && (
-            <div className="funding-overlay">
+          <div className="chart-top-left-stack">
+            {mtfEnabled && (
+              <div className="chart-indicators-legend">
+                <div className={`indicator-legend-row${showMtfVisuals ? '' : ' is-hidden'}`}>
+                  <span className="indicator-legend-name">
+                    <strong>MTF BB</strong>
+                    <span className="indicator-legend-params">
+                      {cfg.len1} ·{' '}
+                      {[
+                        cfg.show1 ? TF_BUTTONS.find((b) => b.sec === cfg.tf1_sec)?.label : null,
+                        cfg.show2 ? TF_BUTTONS.find((b) => b.sec === cfg.tf2_sec)?.label : null,
+                        cfg.show3 ? TF_BUTTONS.find((b) => b.sec === cfg.tf3_sec)?.label : null,
+                      ]
+                        .filter(Boolean)
+                        .join('/') || '—'}
+                    </span>
+                  </span>
+                  <span className="indicator-legend-actions">
+                    <button
+                      type="button"
+                      className="indicator-legend-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleMtfVisible(pane.id, !(cfg.mtf_visible ?? true));
+                      }}
+                      title={showMtfVisuals ? 'Скрыть индикатор' : 'Показать индикатор'}
+                      aria-label={showMtfVisuals ? 'Скрыть индикатор MTF' : 'Показать индикатор MTF'}
+                    >
+                      {showMtfVisuals ? <Eye size={12} /> : <EyeOff size={12} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="indicator-legend-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenMtfSettings(pane);
+                      }}
+                      title="Настройки индикатора MTF"
+                      aria-label="Настройки индикатора MTF"
+                    >
+                      <Settings size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="indicator-legend-btn indicator-legend-close"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleMtf(pane.id, false);
+                      }}
+                      title="Удалить индикатор"
+                      aria-label="Удалить индикатор MTF"
+                    >
+                      <X size={12} />
+                    </button>
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {effectiveFunding && effectiveFunding.length > 0 && (
+              <div className="funding-overlay">
               {effectiveFunding.map((f) => {
                 const primaryClean = Math.abs(f.primaryRubPerLot) < 1e-6 ? 0 : f.primaryRubPerLot;
                 const longRub = Math.abs(primaryClean) < 1e-6 ? 0 : -primaryClean;
@@ -2835,7 +3046,8 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
                 );
               })}
             </div>
-          )}
+            )}
+          </div>
 
           {pendingText && (
             <div
@@ -2997,7 +3209,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
           {!snapshot && <div className="pane-loading">Загрузка данных...</div>}
           {isLoadingHistory && <div className="pane-history-loading">Загрузка истории...</div>}
 
-          {tbl && (
+          {showMtfVisuals && tbl && (
             <table className="mtf-info-table">
               <thead>
                 <tr>

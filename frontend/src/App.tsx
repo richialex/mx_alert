@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CandlestickChart, GitCompareArrows, LayoutGrid, Plus, X } from 'lucide-react';
+import { CandlestickChart, GitCompareArrows, LayoutGrid, Plus, RefreshCw, X } from 'lucide-react';
 import { api, createWebSocketUrl } from './api';
 import { AddPaneModal } from './components/AddPaneModal';
 import { DrawingToolbar } from './components/DrawingToolbar';
@@ -63,6 +63,22 @@ function getInitialTheme(): ThemeMode {
   return saved === 'light' ? 'light' : 'dark';
 }
 
+const DEFAULT_PINNED_TFS = [300, 3600];
+
+function getInitialPinnedTfs(): number[] {
+  try {
+    const raw = window.localStorage.getItem('spread_mtf_pinned_tfs');
+    if (!raw) return DEFAULT_PINNED_TFS;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((n): n is number => typeof n === 'number' && Number.isFinite(n));
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_PINNED_TFS;
+}
+
 export function App() {
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [user, setUser] = useState<UserInfo | null>(null);
@@ -80,7 +96,8 @@ export function App() {
   const [drawings, setDrawings] = useState<DrawingInfo[]>([]);
   const [snapshots, setSnapshots] = useState<Record<string, SpreadSnapshot>>({});
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
-  const [editingPane, setEditingPane] = useState<{ pane: PaneInfo; pairOnly: boolean } | null>(null);
+  const [editingPane, setEditingPane] = useState<{ pane: PaneInfo; section: 'pair' | 'mtf' } | null>(null);
+  const [pinnedTfs, setPinnedTfs] = useState<number[]>(getInitialPinnedTfs);
   const [confirmClosePane, setConfirmClosePane] = useState<PaneInfo | null>(null);
   const [draggingPaneId, setDraggingPaneId] = useState<string | null>(null);
   const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
@@ -121,6 +138,7 @@ export function App() {
   const resyncInFlightRef = useRef(false);
   const initialBuildVersionRef = useRef<string | null>(null);
   const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
   const snapshotsRef = useRef<Record<string, SpreadSnapshot>>({});
   snapshotsRef.current = snapshots;
   const draggingPaneIdRef = useRef<string | null>(null);
@@ -139,6 +157,7 @@ export function App() {
         initialBuildVersionRef.current = h.buildVersion;
       } else if (initialBuildVersionRef.current !== h.buildVersion) {
         setUpdateAvailable(true);
+        setUpdateDismissed(false);
       }
     }
   }, []);
@@ -770,6 +789,33 @@ export function App() {
     setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
   }, []);
 
+  const handleTogglePinTf = useCallback((sec: number) => {
+    setPinnedTfs((prev) => {
+      const next = prev.includes(sec) ? prev.filter((x) => x !== sec) : [...prev, sec].sort((a, b) => a - b);
+      try {
+        window.localStorage.setItem('spread_mtf_pinned_tfs', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleMtf = useCallback(async (paneId: string, enabled: boolean) => {
+    const res = await api.updatePaneConfig(paneId, {
+      mtf_enabled: enabled,
+      ...(enabled ? { mtf_visible: true } : {}),
+    });
+    setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
+    setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
+  }, []);
+
+  const handleToggleMtfVisible = useCallback(async (paneId: string, visible: boolean) => {
+    const res = await api.updatePaneConfig(paneId, { mtf_visible: visible });
+    setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
+    setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
+  }, []);
+
   const handleToggleBidAsk = useCallback(async (paneId: string, showBidAsk: boolean) => {
     const res = await api.updatePaneConfig(paneId, { show_bid_ask: showBidAsk });
     setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
@@ -1019,11 +1065,15 @@ export function App() {
     [],
   );
   const handleQuickEditPair = useCallback(
-    (p: PaneInfo) => setEditingPane({ pane: p, pairOnly: true }),
+    (p: PaneInfo) => setEditingPane({ pane: p, section: 'pair' }),
     [],
   );
   const handleOpenSettings = useCallback(
-    (p: PaneInfo) => setEditingPane({ pane: p, pairOnly: false }),
+    (p: PaneInfo) => setEditingPane({ pane: p, section: 'pair' }),
+    [],
+  );
+  const handleOpenMtfSettings = useCallback(
+    (p: PaneInfo) => setEditingPane({ pane: p, section: 'mtf' }),
     [],
   );
   const handleRequestDeletePane = useCallback((paneId: string) => {
@@ -1073,16 +1123,41 @@ export function App() {
         activeTabId={activeTab?.id ?? null}
         layout={layout}
         theme={theme}
-        updateAvailable={updateAvailable}
         onSelectTab={handleSelectTab}
         onCreateTab={handleCreateTab}
         onRenameTab={handleRenameTab}
         onDeleteTab={handleDeleteTab}
         onLayoutChange={handleLayoutChange}
         onToggleTheme={handleToggleTheme}
-        onApplyUpdate={handleApplyUpdate}
         onLogout={handleLogout}
       />
+
+      {updateAvailable && !updateDismissed && (
+        <div className="update-popup" role="status" aria-live="polite">
+          <div className="update-popup-head">
+            <span className="update-popup-title">
+              <RefreshCw size={15} />
+              <span>Доступна новая версия</span>
+            </span>
+            <button
+              type="button"
+              className="icon-btn update-popup-close"
+              onClick={() => setUpdateDismissed(true)}
+              title="Скрыть уведомление"
+              aria-label="Скрыть уведомление об обновлении"
+            >
+              <X size={14} />
+            </button>
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary update-popup-btn"
+            onClick={handleApplyUpdate}
+          >
+            Обновить
+          </button>
+        </div>
+      )}
 
       {useMobileTabs && (
         <div className="mobile-pane-tabs">
@@ -1156,8 +1231,13 @@ export function App() {
                 onToggleMaximize={handleToggleMaximize}
                 onQuickEditPair={handleQuickEditPair}
                 onOpenSettings={handleOpenSettings}
+                onOpenMtfSettings={handleOpenMtfSettings}
                 onDeletePane={handleRequestDeletePane}
                 onChangeTf={handleChangeTf}
+                pinnedTfs={pinnedTfs}
+                onTogglePinTf={handleTogglePinTf}
+                onToggleMtf={handleToggleMtf}
+                onToggleMtfVisible={handleToggleMtfVisible}
                 onToggleBidAsk={handleToggleBidAsk}
                 onToggleFundingAlert={handleToggleFundingAlert}
                 onLoadMoreHistory={handleLoadMoreHistory}
@@ -1347,7 +1427,7 @@ export function App() {
       {editingPane && (
         <PaneSettingsModal
           pane={editingPane.pane}
-          pairOnly={editingPane.pairOnly}
+          section={editingPane.section}
           onClose={() => setEditingPane(null)}
           onSave={handleSaveSettings}
         />

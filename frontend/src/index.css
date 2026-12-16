@@ -589,18 +589,200 @@ body,
   gap: 6px;
 }
 
+.tf-selector {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
 .tf-group {
   display: flex;
+  align-items: center;
   gap: 1px;
   background: transparent;
   padding: 0;
-  overflow-x: auto;
   max-width: 100%;
-  scrollbar-width: none;
 }
 
-.tf-group::-webkit-scrollbar {
-  display: none;
+.tf-dropdown-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 2px 4px;
+  border-radius: 3px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.tf-dropdown-trigger:hover,
+.tf-dropdown-trigger.open {
+  background: var(--hover-bg);
+  color: var(--text-main);
+}
+
+.tf-dropdown {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  z-index: 40;
+  min-width: 112px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.tf-dropdown-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 7px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  color: var(--text-main);
+  cursor: pointer;
+  user-select: none;
+}
+
+.tf-dropdown-item:hover {
+  background: var(--hover-bg);
+}
+
+.tf-dropdown-item.active {
+  background: var(--tf-active-bg);
+  color: var(--tf-active-text);
+  font-weight: 600;
+}
+
+.tf-star-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 2px;
+  border-radius: 3px;
+  cursor: pointer;
+  opacity: 0.55;
+  transition: opacity 0.12s, color 0.12s;
+}
+
+.tf-dropdown-item:hover .tf-star-btn,
+.tf-star-btn.pinned {
+  opacity: 1;
+}
+
+.tf-star-btn.pinned {
+  color: #f59e0b;
+}
+
+.tf-dropdown-item.active .tf-star-btn:not(.pinned) {
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.ind-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.ind-trigger-btn {
+  width: auto !important;
+  padding: 0 6px !important;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.ind-trigger-btn.active {
+  color: var(--accent);
+  border-color: rgba(59, 130, 246, 0.45);
+  background: rgba(59, 130, 246, 0.12);
+}
+
+.ind-trigger-label {
+  white-space: nowrap;
+}
+
+.indicators-dropdown {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  z-index: 40;
+  width: 248px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px;
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.5);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.indicators-dropdown-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 2px 6px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.indicator-catalog-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-main);
+  text-align: left;
+  padding: 6px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.indicator-catalog-item:hover {
+  background: var(--hover-bg);
+}
+
+.indicator-catalog-item.active {
+  background: rgba(59, 130, 246, 0.12);
+  border-color: rgba(59, 130, 246, 0.35);
+}
+
+.indicator-catalog-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.indicator-catalog-info strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.indicator-catalog-info small {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.25;
+}
+
+.indicator-catalog-check {
+  color: var(--accent);
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
 }
 
 .tf-btn {
@@ -826,8 +1008,8 @@ body,
   white-space: nowrap;
 }
 
-/* Perpetual Futures Funding Overlay (top-left of chart canvas) */
-.funding-overlay {
+/* Top-left chart overlays stack (Indicators Legend + Funding) */
+.chart-top-left-stack {
   position: absolute;
   top: 8px;
   left: 8px;
@@ -837,6 +1019,81 @@ body,
   align-items: flex-start;
   gap: 5px;
   max-width: calc(100% - 76px);
+  pointer-events: none;
+}
+
+.chart-indicators-legend {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  pointer-events: auto;
+}
+
+.indicator-legend-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--table-border);
+  background: var(--table-bg);
+  color: var(--text-main);
+  font-size: 11px;
+  line-height: 1.25;
+  max-width: 100%;
+}
+
+.indicator-legend-row.is-hidden {
+  opacity: 0.6;
+}
+
+.indicator-legend-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.indicator-legend-params {
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.indicator-legend-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.indicator-legend-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 2px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.indicator-legend-btn:hover {
+  background: var(--hover-bg);
+  color: var(--text-main);
+}
+
+.indicator-legend-close:hover {
+  color: var(--red);
+}
+
+/* Perpetual Futures Funding Overlay (top-left of chart canvas) */
+.funding-overlay {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  max-width: 100%;
   pointer-events: none;
 }
 
@@ -2168,13 +2425,18 @@ body,
   }
 
   .tf-group {
-    overflow-x: auto;
-    max-width: calc(100% - 110px);
-    scrollbar-width: none;
+    max-width: 100%;
   }
 
-  .tf-group::-webkit-scrollbar {
+  .ind-trigger-label {
     display: none;
+  }
+
+  .update-popup {
+    top: calc(10px + env(safe-area-inset-top, 0px));
+    left: 12px;
+    right: 12px;
+    width: auto;
   }
 
   .draw-toolbar {
@@ -2319,24 +2581,55 @@ body,
   background: var(--bg-elevated);
 }
 
-.update-pill-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 6px;
-  border: none;
-  background: var(--accent);
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
+.update-popup {
+  position: fixed;
+  top: 52px;
+  right: 14px;
+  z-index: 120;
+  width: 248px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  padding: 10px 12px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
 }
 
-.update-pill-btn:hover {
-  filter: brightness(1.08);
+.update-popup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.update-popup-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.update-popup-title svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.update-popup-close {
+  width: 22px;
+  height: 22px;
+  border: none;
+}
+
+.update-popup-btn {
+  width: 100%;
+  justify-content: center;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
 }
 
 

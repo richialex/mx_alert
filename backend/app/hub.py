@@ -284,7 +284,7 @@ class SpreadHub:
     @staticmethod
     def _required_history_bars(cfg: SpreadConfig) -> int:
         output_bars = 1000 if cfg.base_tf_sec >= 14400 else 2000
-        if cfg.mode == "single":
+        if cfg.mode == "single" or not cfg.mtf_enabled:
             return output_bars
         max_tf = max(
             cfg.tf1_sec if cfg.show1 else cfg.base_tf_sec,

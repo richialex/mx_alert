@@ -96,6 +96,8 @@ export interface SpreadConfig {
   op2: number;
   op3: number;
 
+  mtf_enabled?: boolean;
+  mtf_visible?: boolean;
   mtf_alerts_enabled: boolean;
   mtf_alert_lvl1?: boolean;
   mtf_alert_lvl2?: boolean;
