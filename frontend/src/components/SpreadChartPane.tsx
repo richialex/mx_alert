@@ -15,6 +15,7 @@ import {
   Bell,
   Check,
   ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
   GripVertical,
@@ -401,6 +402,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   const [showAlertList, setShowAlertList] = useState(false);
   const [tfMenuOpen, setTfMenuOpen] = useState(false);
   const [indMenuOpen, setIndMenuOpen] = useState(false);
+  const [indicatorsExpanded, setIndicatorsExpanded] = useState(true);
   const tfMenuRef = useRef<HTMLDivElement | null>(null);
   const indMenuRef = useRef<HTMLDivElement | null>(null);
   const [ruler, setRuler] = useState<RulerState | null>(null);
@@ -2807,64 +2809,6 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
           {renderRuler()}
 
           <div className="chart-top-left-stack">
-            {mtfEnabled && (
-              <div className="chart-indicators-legend">
-                <div className={`indicator-legend-row${showMtfVisuals ? '' : ' is-hidden'}`}>
-                  <span className="indicator-legend-name">
-                    <strong>MTF BB</strong>
-                    <span className="indicator-legend-params">
-                      {cfg.len1} ·{' '}
-                      {[
-                        cfg.show1 ? TF_BUTTONS.find((b) => b.sec === cfg.tf1_sec)?.label : null,
-                        cfg.show2 ? TF_BUTTONS.find((b) => b.sec === cfg.tf2_sec)?.label : null,
-                        cfg.show3 ? TF_BUTTONS.find((b) => b.sec === cfg.tf3_sec)?.label : null,
-                      ]
-                        .filter(Boolean)
-                        .join('/') || '—'}
-                    </span>
-                  </span>
-                  <span className="indicator-legend-actions">
-                    <button
-                      type="button"
-                      className="indicator-legend-btn"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleMtfVisible(pane.id, !(cfg.mtf_visible ?? true));
-                      }}
-                      title={showMtfVisuals ? 'Скрыть индикатор' : 'Показать индикатор'}
-                      aria-label={showMtfVisuals ? 'Скрыть индикатор MTF' : 'Показать индикатор MTF'}
-                    >
-                      {showMtfVisuals ? <Eye size={12} /> : <EyeOff size={12} />}
-                    </button>
-                    <button
-                      type="button"
-                      className="indicator-legend-btn"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenMtfSettings(pane);
-                      }}
-                      title="Настройки индикатора MTF"
-                      aria-label="Настройки индикатора MTF"
-                    >
-                      <Settings size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="indicator-legend-btn indicator-legend-close"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleMtf(pane.id, false);
-                      }}
-                      title="Удалить индикатор"
-                      aria-label="Удалить индикатор MTF"
-                    >
-                      <X size={12} />
-                    </button>
-                  </span>
-                </div>
-              </div>
-            )}
-
             {effectiveFunding && effectiveFunding.length > 0 && (
               <div className="funding-overlay">
               {effectiveFunding.map((f) => {
@@ -3046,6 +2990,78 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
                 );
               })}
             </div>
+            )}
+
+            {mtfEnabled && (
+              <div className="chart-indicators-legend">
+                {indicatorsExpanded && (
+                  <div className={`indicator-legend-row${showMtfVisuals ? '' : ' is-hidden'}`}>
+                    <span className="indicator-legend-name">
+                      <strong>MTF BB</strong>
+                      <span className="indicator-legend-params">
+                        {cfg.len1} ·{' '}
+                        {[
+                          cfg.show1 ? TF_BUTTONS.find((b) => b.sec === cfg.tf1_sec)?.label : null,
+                          cfg.show2 ? TF_BUTTONS.find((b) => b.sec === cfg.tf2_sec)?.label : null,
+                          cfg.show3 ? TF_BUTTONS.find((b) => b.sec === cfg.tf3_sec)?.label : null,
+                        ]
+                          .filter(Boolean)
+                          .join('/') || '—'}
+                      </span>
+                    </span>
+                    <span className="indicator-legend-actions">
+                      <button
+                        type="button"
+                        className="indicator-legend-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleMtfVisible(pane.id, !(cfg.mtf_visible ?? true));
+                        }}
+                        title={showMtfVisuals ? 'Скрыть индикатор' : 'Показать индикатор'}
+                        aria-label={showMtfVisuals ? 'Скрыть индикатор MTF' : 'Показать индикатор MTF'}
+                      >
+                        {showMtfVisuals ? <Eye size={12} /> : <EyeOff size={12} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="indicator-legend-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenMtfSettings(pane);
+                        }}
+                        title="Настройки индикатора MTF"
+                        aria-label="Настройки индикатора MTF"
+                      >
+                        <Settings size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="indicator-legend-btn indicator-legend-close"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleMtf(pane.id, false);
+                        }}
+                        title="Удалить индикатор"
+                        aria-label="Удалить индикатор MTF"
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="indicator-legend-toggle"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setIndicatorsExpanded((v) => !v);
+                  }}
+                  title={indicatorsExpanded ? 'Свернуть список индикаторов' : 'Развернуть список индикаторов'}
+                  aria-label={indicatorsExpanded ? 'Свернуть список индикаторов' : 'Развернуть список индикаторов'}
+                >
+                  {indicatorsExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                </button>
+              </div>
             )}
           </div>
 
