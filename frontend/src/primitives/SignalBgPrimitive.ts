@@ -26,10 +26,15 @@ function hexToRgba(hex: string, alpha: number): string {
   return hex;
 }
 
-class SignalBgRenderer implements ISeriesPrimitivePaneRenderer {
-  private _bands: BgBand[];
+interface PrecomputedSignal {
+  time: number;
+  color: string;
+}
 
-  constructor(bands: BgBand[]) {
+class SignalBgRenderer implements ISeriesPrimitivePaneRenderer {
+  private _bands: BgBand[] = [];
+
+  setBands(bands: BgBand[]) {
     this._bands = bands;
   }
 
@@ -53,7 +58,7 @@ class SignalBgRenderer implements ISeriesPrimitivePaneRenderer {
 
 class SignalBgPaneView implements ISeriesPrimitivePaneView {
   private _source: SignalBgPrimitive;
-  private _bands: BgBand[] = [];
+  private _renderer = new SignalBgRenderer();
 
   constructor(source: SignalBgPrimitive) {
     this._source = source;
@@ -64,11 +69,11 @@ class SignalBgPaneView implements ISeriesPrimitivePaneView {
   }
 
   update() {
-    this._bands = this._source.computeBands();
+    this._renderer.setBands(this._source.computeBands());
   }
 
   renderer(): ISeriesPrimitivePaneRenderer {
-    return new SignalBgRenderer(this._bands);
+    return this._renderer;
   }
 }
 
@@ -76,8 +81,8 @@ export class SignalBgPrimitive implements ISeriesPrimitive<Time> {
   private _chart: IChartApi | null = null;
   private _requestUpdate?: () => void;
   private _paneView = new SignalBgPaneView(this);
-  private _signals: BgSignal[] = [];
-  private _config: SpreadConfig | null = null;
+  private _precomputed: PrecomputedSignal[] = [];
+  private _useBg = false;
 
   attached(param: SeriesAttachedParameter<Time>) {
     this._chart = param.chart;
@@ -90,8 +95,20 @@ export class SignalBgPrimitive implements ISeriesPrimitive<Time> {
   }
 
   setData(signals: BgSignal[], config: SpreadConfig) {
-    this._signals = signals;
-    this._config = config;
+    this._useBg = Boolean(config.use_bg);
+    if (!this._useBg || signals.length === 0) {
+      this._precomputed = [];
+    } else {
+      const pre: PrecomputedSignal[] = new Array(signals.length);
+      for (let i = 0; i < signals.length; i++) {
+        const sig = signals[i];
+        const baseHex = sig.direction === 'up' ? config.up_col : config.dn_col;
+        // Cap background fill alpha slightly so candles remain crisp, scaling proportionally with op1/op2/op3
+        const alpha = Math.min(0.45, sig.opacity * 0.42);
+        pre[i] = { time: sig.time, color: hexToRgba(baseHex, alpha) };
+      }
+      this._precomputed = pre;
+    }
     this._requestUpdate?.();
   }
 
@@ -104,23 +121,38 @@ export class SignalBgPrimitive implements ISeriesPrimitive<Time> {
   }
 
   computeBands(): BgBand[] {
-    if (!this._chart || !this._config || !this._config.use_bg || this._signals.length === 0) {
+    const items = this._precomputed;
+    if (!this._chart || !this._useBg || items.length === 0) {
       return [];
     }
     const timeScale = this._chart.timeScale();
     const width = Math.max(3, timeScale.options().barSpacing || 6);
-    const bands: BgBand[] = [];
+    const visRange = timeScale.getVisibleRange();
+    const fromTime = visRange && typeof visRange.from === 'number' ? visRange.from : null;
+    const toTime = visRange && typeof visRange.to === 'number' ? visRange.to : null;
 
-    for (const sig of this._signals) {
+    let startIdx = 0;
+    if (fromTime !== null) {
+      let lo = 0;
+      let hi = items.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (items[mid].time < fromTime) lo = mid + 1;
+        else hi = mid;
+      }
+      startIdx = lo;
+    }
+
+    const bands: BgBand[] = [];
+    for (let i = startIdx; i < items.length; i++) {
+      const sig = items[i];
+      if (toTime !== null && sig.time > toTime) break;
       const x = timeScale.timeToCoordinate(sig.time as Time);
       if (x === null) continue;
-      const baseHex = sig.direction === 'up' ? this._config.up_col : this._config.dn_col;
-      // Cap background fill alpha slightly so candles remain crisp, scaling proportionally with op1/op2/op3
-      const alpha = Math.min(0.45, sig.opacity * 0.42);
       bands.push({
         x,
         width,
-        color: hexToRgba(baseHex, alpha),
+        color: sig.color,
       });
     }
     return bands;

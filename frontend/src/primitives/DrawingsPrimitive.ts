@@ -130,10 +130,10 @@ class RayPriceAxisView implements ISeriesPrimitiveAxisView {
 }
 
 class DrawingsRenderer implements ISeriesPrimitivePaneRenderer {
-  private _items: RenderDrawing[];
-  private _theme: ThemeMode;
+  private _items: RenderDrawing[] = [];
+  private _theme: ThemeMode = 'dark';
 
-  constructor(items: RenderDrawing[], theme: ThemeMode) {
+  setData(items: RenderDrawing[], theme: ThemeMode) {
     this._items = items;
     this._theme = theme;
   }
@@ -376,7 +376,7 @@ class DrawingsRenderer implements ISeriesPrimitivePaneRenderer {
 
 class DrawingsPaneView implements ISeriesPrimitivePaneView {
   private _source: DrawingsPrimitive;
-  private _items: RenderDrawing[] = [];
+  private _renderer = new DrawingsRenderer();
 
   constructor(source: DrawingsPrimitive) {
     this._source = source;
@@ -387,11 +387,11 @@ class DrawingsPaneView implements ISeriesPrimitivePaneView {
   }
 
   update() {
-    this._items = this._source.computeRenderItems();
+    this._renderer.setData(this._source.computeRenderItems(), this._source.theme);
   }
 
   renderer(): ISeriesPrimitivePaneRenderer {
-    return new DrawingsRenderer(this._items, this._source.theme);
+    return this._renderer;
   }
 }
 
@@ -408,6 +408,7 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
   private _baseTfSec = 60;
   private _hoveredId: string | null = null;
   private _selectedId: string | null = null;
+  private _cachedRenderItems: RenderDrawing[] | null = null;
   public theme: ThemeMode = 'dark';
 
   private _rebuildPriceAxisViews() {
@@ -436,6 +437,7 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
     this._series = null;
     this._requestUpdate = undefined;
     this._priceAxisViews = [];
+    this._cachedRenderItems = null;
   }
 
   setTheme(theme: ThemeMode) {
@@ -447,22 +449,26 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
   setContext(candles: OhlcPoint[], baseTfSec: number) {
     this._candles = candles;
     this._baseTfSec = Math.max(60, baseTfSec);
+    this._cachedRenderItems = null;
     this._requestUpdate?.();
   }
 
   setDrawings(drawings: DrawingInfo[]) {
     this._drawings = drawings;
+    this._cachedRenderItems = null;
     this._rebuildPriceAxisViews();
     this._requestUpdate?.();
   }
 
   setPreview(preview: { kind: DrawingKind; data: DrawingData } | null) {
     this._preview = preview;
+    this._cachedRenderItems = null;
     this._requestUpdate?.();
   }
 
   setDragOverride(id: string | null, data: DrawingData | null) {
     this._dragOverride = id && data ? { id, data } : null;
+    this._cachedRenderItems = null;
     this._rebuildPriceAxisViews();
     this._requestUpdate?.();
   }
@@ -594,13 +600,16 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
       const pItem = this._toRenderItem('__preview__', this._preview.kind, this._preview.data, true, false);
       if (pItem) items.push(pItem);
     }
+    this._cachedRenderItems = items;
     return items;
   }
 
   hitTestDetailed(x: number, y: number, thresholdPx = 10): DrawingHit | null {
-    const items = this.computeRenderItems().filter((it) => !it.isPreview);
+    if (this._drawings.length === 0) return null;
+    const items = this._cachedRenderItems ?? this.computeRenderItems();
     for (let i = items.length - 1; i >= 0; i--) {
       const it = items[i];
+      if (it.isPreview) continue;
       const hitPad = Math.max(thresholdPx, (it.data.lineWidth ?? 2) + 6);
       if (it.kind === 'hline') {
         if (Math.abs(y - it.y1) <= hitPad) {

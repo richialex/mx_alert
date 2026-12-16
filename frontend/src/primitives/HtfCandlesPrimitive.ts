@@ -22,9 +22,9 @@ interface HtfDrawItem {
 }
 
 class HtfCandlesRenderer implements ISeriesPrimitivePaneRenderer {
-  private _items: HtfDrawItem[];
+  private _items: HtfDrawItem[] = [];
 
-  constructor(items: HtfDrawItem[]) {
+  setItems(items: HtfDrawItem[]) {
     this._items = items;
   }
 
@@ -67,7 +67,7 @@ class HtfCandlesRenderer implements ISeriesPrimitivePaneRenderer {
 
 class HtfCandlesPaneView implements ISeriesPrimitivePaneView {
   private _source: HtfCandlesPrimitive;
-  private _items: HtfDrawItem[] = [];
+  private _renderer = new HtfCandlesRenderer();
 
   constructor(source: HtfCandlesPrimitive) {
     this._source = source;
@@ -78,11 +78,11 @@ class HtfCandlesPaneView implements ISeriesPrimitivePaneView {
   }
 
   update() {
-    this._items = this._source.computeDrawItems();
+    this._renderer.setItems(this._source.computeDrawItems());
   }
 
   renderer(): ISeriesPrimitivePaneRenderer {
-    return new HtfCandlesRenderer(this._items);
+    return this._renderer;
   }
 }
 
@@ -125,17 +125,28 @@ export class HtfCandlesPrimitive implements ISeriesPrimitive<Time> {
       return [];
     }
     const timeScale = this._chart.timeScale();
+    const visRange = timeScale.getVisibleRange();
+    const fromTime = visRange && typeof visRange.from === 'number' ? visRange.from : null;
+    const toTime = visRange && typeof visRange.to === 'number' ? visRange.to : null;
+    const barSpacing = timeScale.options().barSpacing || 6;
+    const baseTf = Math.max(60, this._config.base_tf_sec);
     const items: HtfDrawItem[] = [];
 
     for (const c of this._candles) {
-      const xStart = timeScale.timeToCoordinate(c.tStart as Time);
-      if (xStart === null) continue;
+      if (fromTime !== null && toTime !== null && (c.tEnd < fromTime || c.tStart > toTime)) {
+        continue;
+      }
+      let xStart = timeScale.timeToCoordinate(c.tStart as Time);
       let xEnd = timeScale.timeToCoordinate(c.tEnd as Time);
-      if (xEnd === null) {
-        const barSpacing = timeScale.options().barSpacing || 6;
-        const barsCount = Math.max(1, Math.round((c.tEnd - c.tStart) / Math.max(60, this._config.base_tf_sec)));
+      if (xStart === null && xEnd === null) continue;
+      if (xStart === null && xEnd !== null) {
+        const barsCount = Math.max(1, Math.round((c.tEnd - c.tStart) / baseTf));
+        xStart = (xEnd - barsCount * barSpacing) as typeof xEnd;
+      } else if (xEnd === null && xStart !== null) {
+        const barsCount = Math.max(1, Math.round((c.tEnd - c.tStart) / baseTf));
         xEnd = (xStart + barsCount * barSpacing) as typeof xStart;
       }
+      if (xStart === null || xEnd === null) continue;
 
       const span = Math.max(4, xEnd - xStart);
       const pad = span * 0.1;

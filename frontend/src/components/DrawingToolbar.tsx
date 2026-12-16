@@ -58,7 +58,7 @@ interface Props {
   onRequestClearDrawings: () => void;
 }
 
-export const DrawingToolbar: React.FC<Props> = ({
+export const DrawingToolbar: React.FC<Props> = React.memo(({
   activeTool,
   magnetEnabled,
   drawingsLocked,
@@ -121,4 +121,4 @@ export const DrawingToolbar: React.FC<Props> = ({
       )}
     </aside>
   );
-};
+});

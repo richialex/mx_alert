@@ -13,43 +13,22 @@ import {
   AlertInfo,
   AlertStyle,
   AlertTriggerSource,
-  BgSignal,
-  BidAskLiveInfo,
   DrawingData,
   DrawingInfo,
   DrawingKind,
   DrawingTool,
-  FundingItem,
   HealthInfo,
-  HtfCandle,
-  InfoTableData,
   LayoutType,
-  LinePoint,
-  OhlcPoint,
   PaneInfo,
   PaneMode,
+  PaneTickPayload,
   SpreadConfig,
-  SpreadLegsInfo,
   SpreadSnapshot,
   TabInfo,
   ThemeMode,
   ToastItem,
   UserInfo,
 } from './types';
-
-interface PaneTickPayload {
-  candle: OhlcPoint | null;
-  exitCandle?: OhlcPoint | null;
-  bidAsk?: BidAskLiveInfo | null;
-  bbMain: Record<string, LinePoint>;
-  htfBasis: Record<string, LinePoint>;
-  htfCandles: HtfCandle[];
-  bgSignal: BgSignal | null;
-  table: InfoTableData | null;
-  lastPrice: number | null;
-  legs?: SpreadLegsInfo | null;
-  funding?: FundingItem[];
-}
 
 function buildVisibleSlots(
   panes: PaneInfo[],
@@ -76,72 +55,8 @@ function buildVisibleSlots(
   });
 }
 
-function upsertTimePoint<T extends { time: number }>(arr: T[], pt: T | undefined | null, maxLen = 2000): T[] {
-  if (!pt) return arr;
-  if (arr.length === 0) return [pt];
-  const last = arr[arr.length - 1];
-  if (last.time === pt.time) {
-    const copy = arr.slice();
-    copy[copy.length - 1] = pt;
-    return copy;
-  }
-  if (pt.time > last.time) {
-    const copy = [...arr, pt];
-    return copy.length > maxLen ? copy.slice(copy.length - maxLen) : copy;
-  }
-  return arr;
-}
-
 const EMPTY_ALERTS: AlertInfo[] = [];
 const EMPTY_DRAWINGS: DrawingInfo[] = [];
-
-function mergePaneTick(prev: SpreadSnapshot | undefined, tick: PaneTickPayload): SpreadSnapshot | undefined {
-  if (!prev || !tick.candle) return prev;
-  const cap = Math.max(2000, prev.candles.length + 2);
-  const candles = upsertTimePoint(prev.candles, tick.candle, cap);
-  const exitCandles = tick.exitCandle
-    ? upsertTimePoint(prev.exitCandles ?? [], tick.exitCandle, cap)
-    : prev.exitCandles;
-  const bbMain = {
-    u1: upsertTimePoint(prev.bbMain.u1, tick.bbMain.u1, cap),
-    l1: upsertTimePoint(prev.bbMain.l1, tick.bbMain.l1, cap),
-    u2: upsertTimePoint(prev.bbMain.u2, tick.bbMain.u2, cap),
-    l2: upsertTimePoint(prev.bbMain.l2, tick.bbMain.l2, cap),
-    u3: upsertTimePoint(prev.bbMain.u3, tick.bbMain.u3, cap),
-    l3: upsertTimePoint(prev.bbMain.l3, tick.bbMain.l3, cap),
-    mid: upsertTimePoint(prev.bbMain.mid, tick.bbMain.mid, cap),
-  };
-  const htfBasis = {
-    tf1: upsertTimePoint(prev.htfBasis.tf1, tick.htfBasis.tf1, cap),
-    tf2: upsertTimePoint(prev.htfBasis.tf2, tick.htfBasis.tf2, cap),
-    tf3: upsertTimePoint(prev.htfBasis.tf3, tick.htfBasis.tf3, cap),
-  };
-  let htfCandles = prev.htfCandles.slice();
-  for (const hc of tick.htfCandles) {
-    const idx = htfCandles.findIndex((x) => x.tfIndex === hc.tfIndex && x.tStart === hc.tStart);
-    if (idx >= 0) htfCandles[idx] = hc;
-    else htfCandles.push(hc);
-  }
-  const bgSignals = tick.bgSignal
-    ? upsertTimePoint(prev.bgSignals, tick.bgSignal, cap)
-    : prev.bgSignals.length > 0 && prev.bgSignals[prev.bgSignals.length - 1].time === tick.candle.time
-    ? prev.bgSignals.slice(0, -1)
-    : prev.bgSignals;
-  return {
-    ...prev,
-    candles,
-    exitCandles,
-    bidAsk: tick.bidAsk !== undefined ? tick.bidAsk : prev.bidAsk,
-    bbMain,
-    htfBasis,
-    htfCandles,
-    bgSignals,
-    table: tick.table ?? prev.table,
-    lastPrice: tick.lastPrice ?? prev.lastPrice,
-    legs: tick.legs !== undefined ? tick.legs : prev.legs,
-    funding: tick.funding !== undefined ? tick.funding : prev.funding,
-  };
-}
 
 function getInitialTheme(): ThemeMode {
   const saved = window.localStorage.getItem('spread_mtf_theme');
@@ -196,13 +111,18 @@ export function App() {
   const inFlightPanesRef = useRef<Set<string>>(new Set());
   const pendingTicksRef = useRef<Map<string, PaneTickPayload>>(new Map());
   const tickRafRef = useRef<number | null>(null);
+  const tickListenersRef = useRef<Map<string, Set<(tick: PaneTickPayload) => void>>>(new Map());
   const visiblePaneIdsRef = useRef<string[]>([]);
   const syncSeqRef = useRef(0);
   const hiddenSinceRef = useRef<number | null>(null);
+  const hidePauseTimerRef = useRef<number | null>(null);
+  const pausedWsWhileHiddenRef = useRef(false);
   const needsResyncOnVisibleRef = useRef(false);
   const resyncInFlightRef = useRef(false);
   const initialBuildVersionRef = useRef<string | null>(null);
   const [updateAvailable, setUpdateAvailable] = useState(false);
+  const snapshotsRef = useRef<Record<string, SpreadSnapshot>>({});
+  snapshotsRef.current = snapshots;
   const draggingPaneIdRef = useRef<string | null>(null);
   draggingPaneIdRef.current = draggingPaneId;
   const panesRef = useRef<PaneInfo[]>([]);
@@ -449,11 +369,45 @@ export function App() {
     }
   }, [user, handleHealthResponse]);
 
+  const subscribePaneTicks = useCallback((paneId: string, cb: (tick: PaneTickPayload) => void) => {
+    let set = tickListenersRef.current.get(paneId);
+    if (!set) {
+      set = new Set();
+      tickListenersRef.current.set(paneId, set);
+    }
+    set.add(cb);
+    return () => {
+      const current = tickListenersRef.current.get(paneId);
+      if (!current) return;
+      current.delete(cb);
+      if (current.size === 0) {
+        tickListenersRef.current.delete(paneId);
+      }
+    };
+  }, []);
+
+  const flushPendingTicks = useCallback(() => {
+    if (tickRafRef.current !== null || pendingTicksRef.current.size === 0) return;
+    tickRafRef.current = window.requestAnimationFrame(() => {
+      tickRafRef.current = null;
+      const batch = pendingTicksRef.current;
+      if (batch.size === 0) return;
+      pendingTicksRef.current = new Map();
+      for (const [pid, tick] of batch.entries()) {
+        const listeners = tickListenersRef.current.get(pid);
+        if (!listeners || listeners.size === 0) continue;
+        for (const cb of listeners) {
+          cb(tick);
+        }
+      }
+    });
+  }, []);
+
   // Fetch snapshots for newly exposed panes when switching layout up to 6
   useEffect(() => {
     if (!user || panes.length === 0) return;
     for (const { pane: p } of slots) {
-      if (p && !snapshots[p.id] && !inFlightPanesRef.current.has(p.id)) {
+      if (p && !snapshotsRef.current[p.id] && !inFlightPanesRef.current.has(p.id)) {
         inFlightPanesRef.current.add(p.id);
         api
           .getPaneSnapshot(p.id)
@@ -464,7 +418,7 @@ export function App() {
           });
       }
     }
-  }, [slots, panes.length, user, snapshots]);
+  }, [slots, panes.length, user]);
 
   // WebSocket subscription while authenticated
   useEffect(() => {
@@ -502,29 +456,9 @@ export function App() {
           if (msg.type === 'pane_update') {
             setSnapshots((prev) => ({ ...prev, [msg.paneId]: msg.snapshot }));
           } else if (msg.type === 'pane_tick') {
-            if (document.hidden) {
-              needsResyncOnVisibleRef.current = true;
-              return;
-            }
             pendingTicksRef.current.set(msg.paneId, msg.tick);
-            if (tickRafRef.current === null) {
-              tickRafRef.current = window.requestAnimationFrame(() => {
-                tickRafRef.current = null;
-                const batch = pendingTicksRef.current;
-                if (batch.size === 0) return;
-                pendingTicksRef.current = new Map();
-                setSnapshots((prev) => {
-                  let next: Record<string, SpreadSnapshot> | null = null;
-                  for (const [pid, tick] of batch.entries()) {
-                    const merged = mergePaneTick(prev[pid], tick);
-                    if (merged && merged !== prev[pid]) {
-                      if (!next) next = { ...prev };
-                      next[pid] = merged;
-                    }
-                  }
-                  return next ?? prev;
-                });
-              });
+            if (!document.hidden) {
+              flushPendingTicks();
             }
           } else if (msg.type === 'alert_created') {
             const created: AlertInfo = msg.alert;
@@ -570,14 +504,34 @@ export function App() {
     const onVisibilityChange = () => {
       if (document.hidden) {
         hiddenSinceRef.current = Date.now();
+        if (hidePauseTimerRef.current !== null) {
+          window.clearTimeout(hidePauseTimerRef.current);
+        }
+        hidePauseTimerRef.current = window.setTimeout(() => {
+          hidePauseTimerRef.current = null;
+          if (!document.hidden || closed) return;
+          pausedWsWhileHiddenRef.current = true;
+          needsResyncOnVisibleRef.current = true;
+          sendActivePanes([]);
+        }, 5000);
         return;
+      }
+      if (hidePauseTimerRef.current !== null) {
+        window.clearTimeout(hidePauseTimerRef.current);
+        hidePauseTimerRef.current = null;
       }
       const hiddenMs = hiddenSinceRef.current !== null ? Date.now() - hiddenSinceRef.current : 0;
       hiddenSinceRef.current = null;
       ensureConnected();
-      if (needsResyncOnVisibleRef.current || hiddenMs >= 3000) {
+      if (pausedWsWhileHiddenRef.current) {
+        pausedWsWhileHiddenRef.current = false;
+        sendActivePanes(visiblePaneIdsRef.current);
+      }
+      if (needsResyncOnVisibleRef.current || hiddenMs >= 15000) {
         needsResyncOnVisibleRef.current = false;
         void resyncVisiblePanes();
+      } else if (pendingTicksRef.current.size > 0) {
+        flushPendingTicks();
       }
     };
 
@@ -596,6 +550,10 @@ export function App() {
       closed = true;
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('online', onOnline);
+      if (hidePauseTimerRef.current !== null) {
+        window.clearTimeout(hidePauseTimerRef.current);
+        hidePauseTimerRef.current = null;
+      }
       if (pingTimer) window.clearInterval(pingTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (tickRafRef.current !== null) {
@@ -605,7 +563,7 @@ export function App() {
       pendingTicksRef.current.clear();
       wsRef.current?.close();
     };
-  }, [user, pushToast, resyncVisiblePanes]);
+  }, [user, pushToast, resyncVisiblePanes, sendActivePanes, flushPendingTicks]);
 
   const handleLoggedIn = async (loggedUser: UserInfo) => {
     setUser(loggedUser);
@@ -656,8 +614,12 @@ export function App() {
           }
         }),
       );
+      const visibleTargetIds = new Set(targetPanes.map((p) => p.id));
       setSnapshots((prev) => {
-        const next = { ...prev };
+        const next: Record<string, SpreadSnapshot> = {};
+        for (const id of visibleTargetIds) {
+          if (prev[id]) next[id] = prev[id];
+        }
         for (const item of results) {
           if (item) next[item[0]] = item[1];
         }
@@ -1077,6 +1039,14 @@ export function App() {
     setDraggingPaneId(null);
     setDragOverSlot(null);
   }, []);
+  const handleToggleTheme = useCallback(() => setTheme((t) => (t === 'dark' ? 'light' : 'dark')), []);
+  const handleToggleMagnet = useCallback(() => setMagnetEnabled((v) => !v), []);
+  const handleToggleLock = useCallback(() => setDrawingsLocked((v) => !v), []);
+  const handleRequestClearDrawings = useCallback(() => setConfirmClearOpen(true), []);
+  const handleDismissToast = useCallback(
+    (id: string) => setToasts((prev) => prev.filter((t) => t.id !== id)),
+    [],
+  );
 
   const canDragPanes = slots.length > 1 && !maximizedPane && !useMobileTabs;
 
@@ -1109,7 +1079,7 @@ export function App() {
         onRenameTab={handleRenameTab}
         onDeleteTab={handleDeleteTab}
         onLayoutChange={handleLayoutChange}
-        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onToggleTheme={handleToggleTheme}
         onApplyUpdate={handleApplyUpdate}
         onLogout={handleLogout}
       />
@@ -1154,9 +1124,9 @@ export function App() {
           drawingsLocked={drawingsLocked}
           totalDrawingsCount={drawings.length}
           onSelectTool={setActiveTool}
-          onToggleMagnet={() => setMagnetEnabled((v) => !v)}
-          onToggleLock={() => setDrawingsLocked((v) => !v)}
-          onRequestClearDrawings={() => setConfirmClearOpen(true)}
+          onToggleMagnet={handleToggleMagnet}
+          onToggleLock={handleToggleLock}
+          onRequestClearDrawings={handleRequestClearDrawings}
         />
 
         <main className={`charts-grid ${gridClass}`}>
@@ -1201,6 +1171,7 @@ export function App() {
                 onDragOverSlot={handleDragOverSlot}
                 onDropOnSlot={handleReorderPane}
                 onDragEndPane={handleDragEndPane}
+                subscribePaneTicks={subscribePaneTicks}
               />
             ) : (
               <div
@@ -1384,7 +1355,7 @@ export function App() {
 
       <ToastContainer
         toasts={toasts}
-        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+        onDismiss={handleDismissToast}
       />
     </div>
   );

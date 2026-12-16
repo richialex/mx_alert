@@ -65,21 +65,28 @@ export function findMinBalancedPosition(
   return best ? { ...best, foundUnderOnePct: false } : null;
 }
 
+const FMT_RU_INT = new Intl.NumberFormat('ru-RU', {
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 0,
+});
+const FMT_RU_2 = new Intl.NumberFormat('ru-RU', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+const FMT_RU_1_2 = new Intl.NumberFormat('ru-RU', {
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 2,
+});
+
 export function formatRub(val: number): string {
   const abs = Math.abs(val);
-  const formatted = abs.toLocaleString('ru-RU', {
-    minimumFractionDigits: abs >= 100 ? 0 : 2,
-    maximumFractionDigits: abs >= 100 ? 0 : 2,
-  });
+  const formatted = (abs >= 100 ? FMT_RU_INT : FMT_RU_2).format(abs);
   return `${val < 0 ? '-' : ''}${formatted} ₽`;
 }
 
 export function formatSignedRub(val: number): string {
   const abs = Math.abs(val);
-  const formatted = abs.toLocaleString('ru-RU', {
-    minimumFractionDigits: abs >= 100 ? 0 : 1,
-    maximumFractionDigits: abs >= 100 ? 0 : 2,
-  });
+  const formatted = (abs >= 100 ? FMT_RU_INT : FMT_RU_1_2).format(abs);
   const sign = val > 0 ? '+' : val < 0 ? '-' : '';
   return `${sign}${formatted} ₽`;
 }
@@ -92,10 +99,7 @@ export function formatSignedPct(val: number): string {
 export function formatSignedRubExact(val: number): string {
   const clean = Math.abs(val) < 1e-6 ? 0 : val;
   const abs = Math.abs(clean);
-  const formatted = abs.toLocaleString('ru-RU', {
-    minimumFractionDigits: abs >= 1000 ? 1 : 2,
-    maximumFractionDigits: 2,
-  });
+  const formatted = (abs >= 1000 ? FMT_RU_1_2 : FMT_RU_2).format(abs);
   const sign = clean > 0 ? '+' : clean < 0 ? '−' : '';
   return `${sign}${formatted} ₽`;
 }

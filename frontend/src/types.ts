@@ -302,6 +302,20 @@ export interface SpreadSnapshot {
   funding?: FundingItem[];
 }
 
+export interface PaneTickPayload {
+  candle: OhlcPoint | null;
+  exitCandle?: OhlcPoint | null;
+  bidAsk?: BidAskLiveInfo | null;
+  bbMain: Record<string, LinePoint>;
+  htfBasis: Record<string, LinePoint>;
+  htfCandles: HtfCandle[];
+  bgSignal: BgSignal | null;
+  table: InfoTableData | null;
+  lastPrice: number | null;
+  legs?: SpreadLegsInfo | null;
+  funding?: FundingItem[];
+}
+
 export interface WorkspaceResponse {
   user: UserInfo;
   tabs?: TabInfo[];

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CandlestickData,
   ColorType,
@@ -24,13 +24,20 @@ import {
   AlertInfo,
   AlertStyle,
   AlertTriggerSource,
+  BgSignal,
+  BidAskLiveInfo,
   DrawingData,
   DrawingInfo,
   DrawingKind,
   DrawingTool,
+  FundingItem,
+  HtfCandle,
+  InfoTableData,
   OhlcPoint,
   PaneInfo,
+  PaneTickPayload,
   SpreadConfig,
+  SpreadLegsInfo,
   SpreadSnapshot,
   ThemeMode,
 } from '../types';
@@ -90,6 +97,7 @@ interface Props {
   onDragOverSlot?: (slotIndex: number) => void;
   onDropOnSlot?: (slotIndex: number) => void;
   onDragEndPane?: () => void;
+  subscribePaneTicks?: (paneId: string, cb: (tick: PaneTickPayload) => void) => () => void;
 }
 
 interface RulerState {
@@ -220,6 +228,85 @@ function findNearestCandle(candles: OhlcPoint[], targetTs: number): OhlcPoint | 
   return cand;
 }
 
+function toMainCandleData(c: OhlcPoint): CandlestickData<Time> {
+  return c.isBidAsk
+    ? {
+        time: c.time as Time,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        color: c.close >= c.open ? 'rgba(20, 184, 166, 0.78)' : 'rgba(20, 184, 166, 0.22)',
+        borderColor: '#14b8a6',
+        wickColor: '#14b8a6',
+      }
+    : {
+        time: c.time as Time,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+      };
+}
+
+interface LiveOverlayState {
+  lastPrice: number | null;
+  table: InfoTableData | null;
+  legs: SpreadLegsInfo | null;
+  funding: FundingItem[] | undefined;
+}
+
+function sameTable(a: InfoTableData | null, b: InfoTableData | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.allUp !== b.allUp || a.allDn !== b.allDn || a.rows.length !== b.rows.length) return false;
+  for (let i = 0; i < a.rows.length; i++) {
+    const ra = a.rows[i];
+    const rb = b.rows[i];
+    if (
+      ra.up !== rb.up ||
+      ra.down !== rb.down ||
+      ra.active !== rb.active ||
+      ra.show !== rb.show ||
+      ra.z !== rb.z
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameLegs(a: SpreadLegsInfo | null, b: SpreadLegsInfo | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.price1 === b.price1 &&
+    a.price2 === b.price2 &&
+    a.lotValue1 === b.lotValue1 &&
+    a.lotValue2 === b.lotValue2
+  );
+}
+
+function sameFunding(a: FundingItem[] | undefined, b: FundingItem[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const fa = a[i];
+    const fb = b[i];
+    if (
+      fa.symbol !== fb.symbol ||
+      fa.primaryRubPerLot !== fb.primaryRubPerLot ||
+      fa.primaryPct !== fb.primaryPct ||
+      fa.forecastMinutes !== fb.forecastMinutes ||
+      fa.statusPhase !== fb.statusPhase ||
+      (fa.events?.length ?? 0) !== (fb.events?.length ?? 0)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export const SpreadChartPane: React.FC<Props> = React.memo(({
   pane,
   slotIndex,
@@ -257,6 +344,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   onDragOverSlot,
   onDropOnSlot,
   onDragEndPane,
+  subscribePaneTicks,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -275,6 +363,9 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   const alertsRef = useRef<AlertInfo[]>(alerts);
   const drawingsRef = useRef<DrawingInfo[]>(drawings);
   const candlesRef = useRef<OhlcPoint[]>([]);
+  const bgSignalsRef = useRef<BgSignal[]>([]);
+  const htfCandlesRef = useRef<HtfCandle[]>([]);
+  const fundingRef = useRef<FundingItem[]>([]);
   const hasFittedRef = useRef<boolean>(false);
   const lastRenderedRef = useRef<{ sig: string; count: number; firstTime: number; lastTime: number } | null>(null);
   const lastBidAskVisibleRef = useRef<boolean | null>(null);
@@ -305,10 +396,10 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   const [hoveredFundingSym, setHoveredFundingSym] = useState<string | null>(null);
   const [pinnedFundingSym, setPinnedFundingSym] = useState<string | null>(null);
   const [pendingText, setPendingText] = useState<PendingTextState | null>(null);
-  const [hoverCursor, setHoverCursor] = useState<'default' | 'crosshair' | 'move' | 'ns-resize'>('default');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [stylingDrawing, setStylingDrawing] = useState<DrawingInfo | null>(null);
   const [stylingAlert, setStylingAlert] = useState<AlertInfo | null>(null);
+  const [liveOverlay, setLiveOverlay] = useState<LiveOverlayState | null>(null);
 
   const activeToolRef = useRef<DrawingTool>(activeTool);
   const magnetRef = useRef<boolean>(magnetEnabled);
@@ -352,6 +443,18 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   const cfg: SpreadConfig = pane.config;
   const isSingle = cfg.mode === 'single';
   const isLight = theme === 'light';
+  const cfgRef = useRef<SpreadConfig>(cfg);
+  cfgRef.current = cfg;
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    el.style.cursor = activeTool !== 'cursor' ? 'crosshair' : 'default';
+  }, [activeTool]);
+
+  useEffect(() => {
+    setLiveOverlay(null);
+  }, [snapshot]);
 
   useEffect(() => {
     setCustomLots1Input(null);
@@ -705,6 +808,17 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     let hoverTimer: number | null = null;
     let pendingHoverId: string | null = null;
     let shownHoverId: string | null = null;
+    let currentCursor = 'default';
+    let hoverRafId: number | null = null;
+    let lastHoverX = 0;
+    let lastHoverY = 0;
+
+    const setCanvasCursor = (next: string) => {
+      if (currentCursor !== next) {
+        currentCursor = next;
+        el.style.cursor = next;
+      }
+    };
 
     const setPriceRangeHoverTarget = (targetId: string | null) => {
       if (targetId === null) {
@@ -715,8 +829,6 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
         pendingHoverId = null;
         if (shownHoverId !== null) {
           shownHoverId = null;
-          drawingsPrimitiveRef.current?.setHoveredDrawingId(null);
-        } else {
           drawingsPrimitiveRef.current?.setHoveredDrawingId(null);
         }
         return;
@@ -744,8 +856,12 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     clearHoverRef.current = () => setPriceRangeHoverTarget(null);
 
     const handleMouseLeave = () => {
+      if (hoverRafId !== null) {
+        window.cancelAnimationFrame(hoverRafId);
+        hoverRafId = null;
+      }
       setPriceRangeHoverTarget(null);
-      setHoverCursor('default');
+      setCanvasCursor(activeToolRef.current !== 'cursor' ? 'crosshair' : 'default');
     };
 
     const handleMouseMoveHoverAndPreview = (e: MouseEvent) => {
@@ -772,37 +888,54 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
 
       if (tool !== 'cursor') {
         setPriceRangeHoverTarget(null);
-        setHoverCursor('crosshair');
+        setCanvasCursor('crosshair');
         return;
       }
 
-      // Hover cursor affordance for alerts & drawings
-      if (!isInsidePlotArea(e.clientX, e.clientY)) {
-        setPriceRangeHoverTarget(null);
-        setHoverCursor('default');
+      if (e.buttons !== 0) {
         return;
       }
-      const rect = el.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      if (!drawingsLockedRef.current) {
+
+      if (drawingsLockedRef.current || (alertsRef.current.length === 0 && drawingsRef.current.length === 0)) {
+        setPriceRangeHoverTarget(null);
+        setCanvasCursor('default');
+        return;
+      }
+
+      lastHoverX = e.clientX;
+      lastHoverY = e.clientY;
+      if (hoverRafId !== null) return;
+
+      hoverRafId = window.requestAnimationFrame(() => {
+        hoverRafId = null;
+        if (activeToolRef.current !== 'cursor' || drawingsLockedRef.current) return;
+        const rect = el.getBoundingClientRect();
+        const x = lastHoverX - rect.left;
+        const y = lastHoverY - rect.top;
+        const priceScaleW = chart.priceScale('right').width();
+        const timeScaleH = chart.timeScale().height();
+        if (x < 0 || x >= rect.width - priceScaleW || y < 0 || y >= rect.height - timeScaleH) {
+          setPriceRangeHoverTarget(null);
+          setCanvasCursor('default');
+          return;
+        }
         for (const a of alertsRef.current) {
           const lineY = candleSeries.priceToCoordinate(a.price);
           if (lineY !== null && Math.abs(lineY - y) <= 6) {
             setPriceRangeHoverTarget(null);
-            setHoverCursor('ns-resize');
+            setCanvasCursor('ns-resize');
             return;
           }
         }
         const hit = drawingsPrimitiveRef.current?.hitTestDetailed(x, y, 7);
         if (hit) {
           setPriceRangeHoverTarget(hit.kind === 'price_range' ? hit.id : null);
-          setHoverCursor(hit.kind === 'hline' ? 'ns-resize' : 'move');
+          setCanvasCursor(hit.kind === 'hline' ? 'ns-resize' : 'move');
           return;
         }
-      }
-      setPriceRangeHoverTarget(null);
-      setHoverCursor('default');
+        setPriceRangeHoverTarget(null);
+        setCanvasCursor('default');
+      });
     };
 
     const handleContextMenu = (e: MouseEvent) => {
@@ -1038,27 +1171,41 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
         currLogical: startLogical !== null ? Number(startLogical) : null,
       });
 
+      let rulerRafId: number | null = null;
+      let latestRulerX = e.clientX;
+      let latestRulerY = e.clientY;
+
       const onMove = (mv: MouseEvent) => {
-        const r = el.getBoundingClientRect();
-        const currX = Math.max(0, Math.min(r.width, mv.clientX - r.left));
-        const currY = Math.max(0, Math.min(r.height, mv.clientY - r.top));
-        const currPrice = series.coordinateToPrice(currY);
-        if (currPrice === null || !Number.isFinite(currPrice)) return;
-        const currLogical = chartInst.timeScale().coordinateToLogical(currX);
-        setRuler((prev) =>
-          prev
-            ? {
-                ...prev,
-                currX,
-                currY,
-                currPrice,
-                currLogical: currLogical !== null ? Number(currLogical) : null,
-              }
-            : null,
-        );
+        latestRulerX = mv.clientX;
+        latestRulerY = mv.clientY;
+        if (rulerRafId !== null) return;
+        rulerRafId = window.requestAnimationFrame(() => {
+          rulerRafId = null;
+          const r = el.getBoundingClientRect();
+          const currX = Math.max(0, Math.min(r.width, latestRulerX - r.left));
+          const currY = Math.max(0, Math.min(r.height, latestRulerY - r.top));
+          const currPrice = series.coordinateToPrice(currY);
+          if (currPrice === null || !Number.isFinite(currPrice)) return;
+          const currLogical = chartInst.timeScale().coordinateToLogical(currX);
+          setRuler((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  currX,
+                  currY,
+                  currPrice,
+                  currLogical: currLogical !== null ? Number(currLogical) : null,
+                }
+              : null,
+          );
+        });
       };
 
       const onStop = () => {
+        if (rulerRafId !== null) {
+          window.cancelAnimationFrame(rulerRafId);
+          rulerRafId = null;
+        }
         setRuler(null);
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onStop);
@@ -1576,6 +1723,10 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     el.addEventListener('touchcancel', handleTouchCancel, true);
 
     return () => {
+      if (hoverRafId !== null) {
+        window.cancelAnimationFrame(hoverRafId);
+        hoverRafId = null;
+      }
       clearTouchTimers();
       setPriceRangeHoverTarget(null);
       clearHoverRef.current = null;
@@ -1708,6 +1859,59 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     cfg.bb_t3,
   ]);
 
+  const syncBidAskLines = useCallback((series: ISeriesApi<'Candlestick'>, ba: BidAskLiveInfo | null) => {
+    if (ba) {
+      if (lastBidAskVisibleRef.current !== true) {
+        series.applyOptions({ priceLineVisible: false, lastValueVisible: false });
+        lastBidAskVisibleRef.current = true;
+      }
+      const prevBa = lastBidAskPricesRef.current;
+      if (entryPriceLineRef.current) {
+        if (!prevBa || prevBa.entry !== ba.entry) {
+          entryPriceLineRef.current.applyOptions({ price: ba.entry });
+        }
+      } else {
+        entryPriceLineRef.current = series.createPriceLine({
+          price: ba.entry,
+          color: '#14b8a6',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: 'Купить',
+        });
+      }
+      if (exitPriceLineRef.current) {
+        if (!prevBa || prevBa.exit !== ba.exit) {
+          exitPriceLineRef.current.applyOptions({ price: ba.exit });
+        }
+      } else {
+        exitPriceLineRef.current = series.createPriceLine({
+          price: ba.exit,
+          color: '#ef5350',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: 'Продать',
+        });
+      }
+      lastBidAskPricesRef.current = { entry: ba.entry, exit: ba.exit };
+    } else {
+      if (lastBidAskVisibleRef.current !== false) {
+        series.applyOptions({ priceLineVisible: true, lastValueVisible: true });
+        lastBidAskVisibleRef.current = false;
+      }
+      lastBidAskPricesRef.current = null;
+      if (entryPriceLineRef.current) {
+        series.removePriceLine(entryPriceLineRef.current);
+        entryPriceLineRef.current = null;
+      }
+      if (exitPriceLineRef.current) {
+        series.removePriceLine(exitPriceLineRef.current);
+        exitPriceLineRef.current = null;
+      }
+    }
+  }, []);
+
   // Update series data and colors on snapshot/config update (incremental when possible)
   useEffect(() => {
     const series = candleSeriesRef.current;
@@ -1715,28 +1919,11 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     const chart = chartRef.current;
     if (!series || !chart || !snapshot) return;
 
-    const toMainCandleData = (c: OhlcPoint): CandlestickData<Time> =>
-      c.isBidAsk
-        ? {
-            time: c.time as Time,
-            open: c.open,
-            high: c.high,
-            low: c.low,
-            close: c.close,
-            color: c.close >= c.open ? 'rgba(20, 184, 166, 0.78)' : 'rgba(20, 184, 166, 0.22)',
-            borderColor: '#14b8a6',
-            wickColor: '#14b8a6',
-          }
-        : {
-            time: c.time as Time,
-            open: c.open,
-            high: c.high,
-            low: c.low,
-            close: c.close,
-          };
-
-    candlesRef.current = snapshot.candles;
+    candlesRef.current = snapshot.candles.slice();
     const showSpreadOverlays = cfg.mode !== 'single';
+    bgSignalsRef.current = showSpreadOverlays ? snapshot.bgSignals.slice() : [];
+    htfCandlesRef.current = showSpreadOverlays ? snapshot.htfCandles.slice() : [];
+    fundingRef.current = snapshot.funding ? snapshot.funding.slice() : [];
     const sig = `${cfg.mode}|${cfg.instrument1}|${cfg.instrument2}|${cfg.base_tf_sec}|${cfg.spread_type}|${cfg.multiplier}|${cfg.show_bid_ask ?? true}|${cfg.len1}|${cfg.len2}|${cfg.len3}|${cfg.mult1}|${cfg.mult2}|${cfg.mult3}|${cfg.tf1_sec}|${cfg.tf2_sec}|${cfg.tf3_sec}|${cfg.show1}|${cfg.show2}|${cfg.show3}|${cfg.line1}|${cfg.line2}|${cfg.line3}|${cfg.show_main}|${cfg.show_mid}|${cfg.bb_t1}|${cfg.bb_t2}|${cfg.bb_t3}|${snapshot._syncSeq ?? 0}`;
 
     const bb = bbRefs.current;
@@ -1869,59 +2056,10 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     }
 
     const ba = showSpreadOverlays ? snapshot.bidAsk ?? null : null;
-    if (ba) {
-      if (lastBidAskVisibleRef.current !== true) {
-        series.applyOptions({ priceLineVisible: false, lastValueVisible: false });
-        lastBidAskVisibleRef.current = true;
-      }
-      const prevBa = lastBidAskPricesRef.current;
-      if (entryPriceLineRef.current) {
-        if (!prevBa || prevBa.entry !== ba.entry) {
-          entryPriceLineRef.current.applyOptions({ price: ba.entry });
-        }
-      } else {
-        entryPriceLineRef.current = series.createPriceLine({
-          price: ba.entry,
-          color: '#14b8a6',
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
-          axisLabelVisible: true,
-          title: 'Купить',
-        });
-      }
-      if (exitPriceLineRef.current) {
-        if (!prevBa || prevBa.exit !== ba.exit) {
-          exitPriceLineRef.current.applyOptions({ price: ba.exit });
-        }
-      } else {
-        exitPriceLineRef.current = series.createPriceLine({
-          price: ba.exit,
-          color: '#ef5350',
-          lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
-          axisLabelVisible: true,
-          title: 'Продать',
-        });
-      }
-      lastBidAskPricesRef.current = { entry: ba.entry, exit: ba.exit };
-    } else {
-      if (lastBidAskVisibleRef.current !== false) {
-        series.applyOptions({ priceLineVisible: true, lastValueVisible: true });
-        lastBidAskVisibleRef.current = false;
-      }
-      lastBidAskPricesRef.current = null;
-      if (entryPriceLineRef.current) {
-        series.removePriceLine(entryPriceLineRef.current);
-        entryPriceLineRef.current = null;
-      }
-      if (exitPriceLineRef.current) {
-        series.removePriceLine(exitPriceLineRef.current);
-        exitPriceLineRef.current = null;
-      }
-    }
+    syncBidAskLines(series, ba);
 
     const lastTs = lastCandle ? lastCandle.time : 0;
-    const bgSignalsList = showSpreadOverlays ? snapshot.bgSignals : [];
+    const bgSignalsList = bgSignalsRef.current;
     const lastBg = bgSignalsList.length > 0 ? bgSignalsList[bgSignalsList.length - 1] : null;
     const bgSig = `${showSpreadOverlays}|${bgSignalsList.length}|${lastBg ? `${lastBg.time}:${lastBg.direction}:${lastBg.level}:${lastBg.opacity}` : ''}|${cfg.use_bg}|${cfg.up_col}|${cfg.dn_col}|${cfg.op1}|${cfg.op2}|${cfg.op3}`;
     if (lastBgSigRef.current !== bgSig) {
@@ -1929,15 +2067,15 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
       lastBgSigRef.current = bgSig;
     }
 
-    const fundingList = snapshot.funding ?? [];
+    const fundingList = fundingRef.current;
     const fundingSig = fundingList.map((f) => `${f.symbol}:${f.events?.length ?? 0}`).join('|');
     const sessionSig = `${candles.length}|${lastTs}|${cfg.base_tf_sec}|${fundingSig}`;
     if (lastSessionCtxRef.current !== sessionSig) {
-      sessionPrimitiveRef.current?.setContext(candles, cfg.base_tf_sec, fundingList);
+      sessionPrimitiveRef.current?.setContext(candlesRef.current, cfg.base_tf_sec, fundingList);
       lastSessionCtxRef.current = sessionSig;
     }
 
-    const htfList = showSpreadOverlays ? snapshot.htfCandles : [];
+    const htfList = htfCandlesRef.current;
     const htfTail = htfList.slice(-3).map((h) => `${h.tfIndex}:${h.tStart}:${h.high}:${h.low}:${h.close}`).join('|');
     const htfSig = `${showSpreadOverlays}|${htfList.length}|${htfTail}|${cfg.show1}|${cfg.show2}|${cfg.show3}|${cfg.up1}|${cfg.dn1}|${cfg.up2}|${cfg.dn2}|${cfg.up3}|${cfg.dn3}`;
     if (lastHtfSigRef.current !== htfSig) {
@@ -1947,10 +2085,176 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
 
     const dCtx = lastDrawingsCtxRef.current;
     if (!dCtx || dCtx.count !== candles.length || dCtx.lastTime !== lastTs || dCtx.tf !== cfg.base_tf_sec) {
-      drawingsPrimitiveRef.current?.setContext(candles, cfg.base_tf_sec);
+      drawingsPrimitiveRef.current?.setContext(candlesRef.current, cfg.base_tf_sec);
       lastDrawingsCtxRef.current = { count: candles.length, lastTime: lastTs, tf: cfg.base_tf_sec };
     }
-  }, [snapshot, cfg]);
+  }, [snapshot, cfg, syncBidAskLines]);
+
+  // Imperative live tick subscription (bypasses top-level App state & full array copies)
+  useEffect(() => {
+    if (!subscribePaneTicks) return;
+    return subscribePaneTicks(pane.id, (tick) => {
+      const series = candleSeriesRef.current;
+      const exitSeries = exitSeriesRef.current;
+      const chart = chartRef.current;
+      const prevRendered = lastRenderedRef.current;
+      if (!series || !chart || !tick.candle || !prevRendered) return;
+
+      const curCfg = cfgRef.current;
+      const showSpreadOverlays = curCfg.mode !== 'single';
+      const candles = candlesRef.current;
+      const lastC = candles.length > 0 ? candles[candles.length - 1] : null;
+      if (lastC && lastC.time === tick.candle.time) {
+        candles[candles.length - 1] = tick.candle;
+      } else if (!lastC || tick.candle.time > lastC.time) {
+        candles.push(tick.candle);
+        if (candles.length > 2600 && prevRendered.count <= 2100) {
+          candles.splice(0, candles.length - 2000);
+        }
+      } else {
+        return;
+      }
+
+      series.update(toMainCandleData(tick.candle));
+      lastRenderedRef.current = {
+        sig: prevRendered.sig,
+        count: candles.length,
+        firstTime: candles[0].time,
+        lastTime: tick.candle.time,
+      };
+
+      if (showSpreadOverlays) {
+        const bb = bbRefs.current;
+        const hb = htfBasisRefs.current;
+        const updateLinePt = (line: ISeriesApi<'Line'> | undefined, pt: { time: number; value: number } | undefined) => {
+          if (line && pt) line.update({ time: pt.time as Time, value: pt.value });
+        };
+        updateLinePt(bb.u1, tick.bbMain.u1);
+        updateLinePt(bb.l1, tick.bbMain.l1);
+        updateLinePt(bb.u2, tick.bbMain.u2);
+        updateLinePt(bb.l2, tick.bbMain.l2);
+        updateLinePt(bb.u3, tick.bbMain.u3);
+        updateLinePt(bb.l3, tick.bbMain.l3);
+        updateLinePt(bb.mid, tick.bbMain.mid);
+        updateLinePt(hb.tf1, tick.htfBasis.tf1);
+        updateLinePt(hb.tf2, tick.htfBasis.tf2);
+        updateLinePt(hb.tf3, tick.htfBasis.tf3);
+
+        if (exitSeries && tick.exitCandle) {
+          const prevExitTime = lastExitTimeRef.current;
+          if (!lastExitWasEmptyRef.current && prevExitTime !== null && tick.exitCandle.time >= prevExitTime) {
+            exitSeries.update({
+              time: tick.exitCandle.time as Time,
+              open: tick.exitCandle.open,
+              high: tick.exitCandle.high,
+              low: tick.exitCandle.low,
+              close: tick.exitCandle.close,
+            });
+          } else {
+            exitSeries.setData([
+              {
+                time: tick.exitCandle.time as Time,
+                open: tick.exitCandle.open,
+                high: tick.exitCandle.high,
+                low: tick.exitCandle.low,
+                close: tick.exitCandle.close,
+              },
+            ]);
+          }
+          lastExitWasEmptyRef.current = false;
+          lastExitTimeRef.current = tick.exitCandle.time;
+        }
+
+        if (tick.bidAsk !== undefined) {
+          syncBidAskLines(series, tick.bidAsk ?? null);
+        }
+
+        const bgList = bgSignalsRef.current;
+        if (tick.bgSignal) {
+          const lastBg = bgList.length > 0 ? bgList[bgList.length - 1] : null;
+          if (lastBg && lastBg.time === tick.bgSignal.time) {
+            bgList[bgList.length - 1] = tick.bgSignal;
+          } else if (!lastBg || tick.bgSignal.time > lastBg.time) {
+            bgList.push(tick.bgSignal);
+            if (bgList.length > 2600 && prevRendered.count <= 2100) {
+              bgList.splice(0, bgList.length - 2000);
+            }
+          }
+        } else if (bgList.length > 0 && bgList[bgList.length - 1].time === tick.candle.time) {
+          bgList.pop();
+        }
+        const curLastBg = bgList.length > 0 ? bgList[bgList.length - 1] : null;
+        const bgSig = `${showSpreadOverlays}|${bgList.length}|${curLastBg ? `${curLastBg.time}:${curLastBg.direction}:${curLastBg.level}:${curLastBg.opacity}` : ''}|${curCfg.use_bg}|${curCfg.up_col}|${curCfg.dn_col}|${curCfg.op1}|${curCfg.op2}|${curCfg.op3}`;
+        if (lastBgSigRef.current !== bgSig) {
+          bgPrimitiveRef.current?.setData(bgList, curCfg);
+          lastBgSigRef.current = bgSig;
+        }
+
+        const htfList = htfCandlesRef.current;
+        for (const hc of tick.htfCandles) {
+          let foundIdx = -1;
+          for (let i = htfList.length - 1; i >= 0; i--) {
+            if (htfList[i].tfIndex === hc.tfIndex && htfList[i].tStart === hc.tStart) {
+              foundIdx = i;
+              break;
+            }
+          }
+          if (foundIdx >= 0) htfList[foundIdx] = hc;
+          else htfList.push(hc);
+        }
+        if (htfList.length > 400 && candles.length > 0) {
+          const minT = candles[0].time;
+          htfCandlesRef.current = htfList.filter((h) => h.tEnd >= minT);
+        }
+        const curHtf = htfCandlesRef.current;
+        const htfTail = curHtf.slice(-3).map((h) => `${h.tfIndex}:${h.tStart}:${h.high}:${h.low}:${h.close}`).join('|');
+        const htfSig = `${showSpreadOverlays}|${curHtf.length}|${htfTail}|${curCfg.show1}|${curCfg.show2}|${curCfg.show3}|${curCfg.up1}|${curCfg.dn1}|${curCfg.up2}|${curCfg.dn2}|${curCfg.up3}|${curCfg.dn3}`;
+        if (lastHtfSigRef.current !== htfSig) {
+          htfPrimitiveRef.current?.setData(curHtf, curCfg);
+          lastHtfSigRef.current = htfSig;
+        }
+      }
+
+      if (tick.funding !== undefined) {
+        fundingRef.current = tick.funding;
+      }
+      const fundingList = fundingRef.current;
+      const fundingSig = fundingList.map((f) => `${f.symbol}:${f.events?.length ?? 0}`).join('|');
+      const sessionSig = `${candles.length}|${tick.candle.time}|${curCfg.base_tf_sec}|${fundingSig}`;
+      if (lastSessionCtxRef.current !== sessionSig) {
+        sessionPrimitiveRef.current?.setContext(candles, curCfg.base_tf_sec, fundingList);
+        lastSessionCtxRef.current = sessionSig;
+      }
+
+      const dCtx = lastDrawingsCtxRef.current;
+      if (!dCtx || dCtx.count !== candles.length || dCtx.lastTime !== tick.candle.time || dCtx.tf !== curCfg.base_tf_sec) {
+        drawingsPrimitiveRef.current?.setContext(candles, curCfg.base_tf_sec);
+        lastDrawingsCtxRef.current = { count: candles.length, lastTime: tick.candle.time, tf: curCfg.base_tf_sec };
+      }
+
+      setLiveOverlay((prev) => {
+        const nextLastPrice = tick.lastPrice !== undefined ? tick.lastPrice : (prev?.lastPrice ?? null);
+        const nextTable = tick.table !== undefined ? tick.table : (prev?.table ?? null);
+        const nextLegs = tick.legs !== undefined ? tick.legs : (prev?.legs ?? null);
+        const nextFunding = tick.funding !== undefined ? tick.funding : prev?.funding;
+        if (
+          prev &&
+          prev.lastPrice === nextLastPrice &&
+          sameTable(prev.table, nextTable) &&
+          sameLegs(prev.legs, nextLegs) &&
+          sameFunding(prev.funding, nextFunding)
+        ) {
+          return prev;
+        }
+        return {
+          lastPrice: nextLastPrice,
+          table: nextTable,
+          legs: nextLegs,
+          funding: nextFunding,
+        };
+      });
+    });
+  }, [pane.id, subscribePaneTicks, syncBidAskLines]);
 
   // Sync persisted drawings
   useEffect(() => {
@@ -1998,14 +2302,27 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     }
   }, [alerts, isLight]);
 
-  const tbl = !isSingle ? snapshot?.table : null;
-  const legs = !isSingle ? snapshot?.legs ?? null : null;
-  const minPos = legs ? findMinBalancedPosition(legs.lotValue1, legs.lotValue2) : null;
+  const effectiveLastPrice = liveOverlay?.lastPrice ?? snapshot?.lastPrice;
+  const tbl = !isSingle ? (liveOverlay?.table ?? snapshot?.table ?? null) : null;
+  const legs = !isSingle ? (liveOverlay?.legs ?? snapshot?.legs ?? null) : null;
+  const effectiveFunding = liveOverlay?.funding ?? snapshot?.funding;
+  const lotValue1 = legs?.lotValue1;
+  const lotValue2 = legs?.lotValue2;
+  const minPos = useMemo(
+    () => (lotValue1 !== undefined && lotValue2 !== undefined ? findMinBalancedPosition(lotValue1, lotValue2) : null),
+    [lotValue1, lotValue2],
+  );
   const parsedLots1 = customLots1Input === null ? minPos?.lots1 ?? 1 : Number(customLots1Input);
-  const activeCalc =
-    legs && Number.isFinite(parsedLots1) && parsedLots1 >= 1
-      ? calcPositionForLots1(legs.lotValue1, legs.lotValue2, parsedLots1)
-      : null;
+  const activeCalc = useMemo(
+    () =>
+      lotValue1 !== undefined &&
+      lotValue2 !== undefined &&
+      Number.isFinite(parsedLots1) &&
+      parsedLots1 >= 1
+        ? calcPositionForLots1(lotValue1, lotValue2, parsedLots1)
+        : null,
+    [lotValue1, lotValue2, parsedLots1],
+  );
 
   const commitTextDrawing = () => {
     if (!pendingText) return;
@@ -2115,8 +2432,8 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
           <span className="pane-meta">
             {isSingle ? '1 тикер' : `${cfg.spread_type === 'Divide' ? '÷' : '−'} ×${cfg.multiplier}`}
           </span>
-          {snapshot?.lastPrice !== null && snapshot?.lastPrice !== undefined && (
-            <span className="pane-price">{snapshot.lastPrice.toFixed(3)}</span>
+          {effectiveLastPrice !== null && effectiveLastPrice !== undefined && (
+            <span className="pane-price">{effectiveLastPrice.toFixed(3)}</span>
           )}
         </div>
 
@@ -2332,15 +2649,14 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
           ref={containerRef}
           className="pane-canvas"
           style={{
-            cursor: activeTool !== 'cursor' ? 'crosshair' : hoverCursor,
             touchAction: activeTool !== 'cursor' ? 'none' : 'auto',
           }}
         />
           {renderRuler()}
 
-          {snapshot?.funding && snapshot.funding.length > 0 && (
+          {effectiveFunding && effectiveFunding.length > 0 && (
             <div className="funding-overlay">
-              {snapshot.funding.map((f) => {
+              {effectiveFunding.map((f) => {
                 const primaryClean = Math.abs(f.primaryRubPerLot) < 1e-6 ? 0 : f.primaryRubPerLot;
                 const longRub = Math.abs(primaryClean) < 1e-6 ? 0 : -primaryClean;
                 const shortRub = primaryClean;

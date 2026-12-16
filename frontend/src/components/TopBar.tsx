@@ -20,7 +20,7 @@ interface Props {
   onLogout: () => void;
 }
 
-export const TopBar: React.FC<Props> = ({
+export const TopBar: React.FC<Props> = React.memo(({
   user,
   tabs,
   activeTabId,
@@ -213,4 +213,4 @@ export const TopBar: React.FC<Props> = ({
       </div>
     </header>
   );
-};
+});

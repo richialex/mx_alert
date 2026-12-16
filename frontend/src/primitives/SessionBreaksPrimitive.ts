@@ -53,12 +53,12 @@ function findNearestCandleTime(candles: OhlcPoint[], targetTs: number, maxDiffSe
 }
 
 class SessionBreaksRenderer implements ISeriesPrimitivePaneRenderer {
-  private _breaks: DayBreakItem[];
-  private _bars: FundingBarItem[];
-  private _barWidth: number;
-  private _theme: ThemeMode;
+  private _breaks: DayBreakItem[] = [];
+  private _bars: FundingBarItem[] = [];
+  private _barWidth = 6;
+  private _theme: ThemeMode = 'dark';
 
-  constructor(breaks: DayBreakItem[], bars: FundingBarItem[], barWidth: number, theme: ThemeMode) {
+  setData(breaks: DayBreakItem[], bars: FundingBarItem[], barWidth: number, theme: ThemeMode) {
     this._breaks = breaks;
     this._bars = bars;
     this._barWidth = barWidth;
@@ -140,9 +140,7 @@ class SessionBreaksRenderer implements ISeriesPrimitivePaneRenderer {
 
 class SessionBreaksPaneView implements ISeriesPrimitivePaneView {
   private _source: SessionBreaksPrimitive;
-  private _breaks: DayBreakItem[] = [];
-  private _bars: FundingBarItem[] = [];
-  private _barWidth = 6;
+  private _renderer = new SessionBreaksRenderer();
 
   constructor(source: SessionBreaksPrimitive) {
     this._source = source;
@@ -154,13 +152,11 @@ class SessionBreaksPaneView implements ISeriesPrimitivePaneView {
 
   update() {
     const res = this._source.computeRenderData();
-    this._breaks = res.breaks;
-    this._bars = res.bars;
-    this._barWidth = res.barWidth;
+    this._renderer.setData(res.breaks, res.bars, res.barWidth, this._source.theme);
   }
 
   renderer(): ISeriesPrimitivePaneRenderer {
-    return new SessionBreaksRenderer(this._breaks, this._bars, this._barWidth, this._source.theme);
+    return this._renderer;
   }
 }
 
@@ -240,15 +236,24 @@ export class SessionBreaksPrimitive implements ISeriesPrimitive<Time> {
     const ts = this._chart.timeScale();
     const spacing = ts.options().barSpacing || 6;
     const barWidth = Math.max(4, Math.min(14, spacing * 0.68));
+    const visRange = ts.getVisibleRange();
+    const fromTime = visRange && typeof visRange.from === 'number' ? visRange.from : null;
+    const toTime = visRange && typeof visRange.to === 'number' ? visRange.to : null;
 
     const breaks: DayBreakItem[] = [];
     for (const d of this._dayStartCandles) {
+      if (fromTime !== null && toTime !== null && (d.time < fromTime || d.time > toTime)) {
+        continue;
+      }
       const x = ts.timeToCoordinate(d.time as Time);
       if (x !== null) breaks.push({ x, label: d.label });
     }
 
     const bars: FundingBarItem[] = [];
     for (const p of this._fundingPoints) {
+      if (fromTime !== null && toTime !== null && (p.time < fromTime || p.time > toTime)) {
+        continue;
+      }
       const x = ts.timeToCoordinate(p.time as Time);
       if (x !== null) {
         bars.push({ x, rubPerLot: p.rubPerLot, heightRatio: p.heightRatio });

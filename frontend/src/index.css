@@ -11,7 +11,7 @@
   --green: #22c55e;
   --red: #ef4444;
   --amber: #f59e0b;
-  --table-bg: rgba(8, 12, 20, 0.84);
+  --table-bg: rgba(8, 12, 20, 0.91);
   --table-border: rgba(107, 114, 128, 0.45);
   --hover-bg: rgba(255, 255, 255, 0.06);
   --tf-active-bg: #263248;
@@ -34,7 +34,7 @@
   --green: #16a34a;
   --red: #dc2626;
   --amber: #d97706;
-  --table-bg: rgba(255, 255, 255, 0.92);
+  --table-bg: rgba(255, 255, 255, 0.95);
   --table-border: rgba(148, 163, 184, 0.6);
   --hover-bg: rgba(15, 23, 42, 0.06);
   --tf-active-bg: #2563eb;
@@ -860,7 +860,6 @@ body,
   border: 1px solid var(--table-border);
   background: var(--table-bg);
   color: var(--text-muted);
-  backdrop-filter: blur(5px);
   border-radius: 6px;
   padding: 0 7px;
   cursor: pointer;
@@ -883,7 +882,6 @@ body,
   border: 1px solid var(--table-border);
   background: var(--table-bg);
   color: var(--text-main);
-  backdrop-filter: blur(5px);
   border-radius: 6px;
   padding: 4px 8px;
   font-size: 11px;
@@ -1156,7 +1154,6 @@ body,
   border: 1px solid var(--table-border);
   font-size: 10px;
   pointer-events: none;
-  backdrop-filter: blur(4px);
 }
 
 .mtf-info-table th,
