@@ -471,6 +471,8 @@ def compute_spread_snapshot(
     is_perp1: bool = False,
     is_perp2: bool = False,
     perp_funding_ann_pct: float | None = None,
+    daily_bars1: list[Bar] | None = None,
+    daily_bars2: list[Bar] | None = None,
 ) -> dict[str, Any]:
     """Exact 1-to-1 Python port of spread_mtf.md."""
     use_bid_ask = bool(cfg.show_bid_ask)
@@ -812,12 +814,21 @@ def compute_spread_snapshot(
             q2 = _quote_units(market2, ls2, vm2)
             parity_ratio = (q1 / q2) if q2 > 0 else 1.0
 
-            # Compute historical median implied rate for auto/implied_hist calibration
+            # Compute historical median implied rate from fixed 30-day window
+            # (daily bars preferred so Fair Value never shifts on scroll-back, TF switch, or reload)
             hist_implied_median: float | None = None
-            sample_bars = out_aligned
-            if len(sample_bars) > 400:
-                step = max(1, len(sample_bars) // 400)
-                sample_bars = sample_bars[::step]
+            sample_bars: list[tuple[int, Bar, Bar]] = []
+            if daily_bars1 and daily_bars2:
+                daily_aligned = align_pair_bars(daily_bars1, daily_bars2)
+                sample_bars = daily_aligned[-30:]
+            else:
+                cutoff_ts = latest_ts - 30 * 86400
+                window_30d = [x for x in aligned if x[0] >= cutoff_ts]
+                if len(window_30d) > 400:
+                    step = max(1, len(window_30d) // 400)
+                    sample_bars = window_30d[::step]
+                else:
+                    sample_bars = window_30d
             implied_samples: list[float] = []
             for ts_s, b1_s, b2_s in sample_bars:
                 if cfg.spread_type == "Divide":

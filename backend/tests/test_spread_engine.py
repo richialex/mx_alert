@@ -406,3 +406,40 @@ def test_fair_value_quote_unit_parity_si_usdrubf_and_sbrf_sber():
     info_sber = snap_sber["fairValueInfo"]
     assert info_sber is not None
     assert 102.0 < info_sber["fairPrice"] < 104.5
+
+
+def test_fair_value_scroll_invariance_with_daily_bars():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    msk = ZoneInfo("Europe/Moscow")
+    end_ts = int(datetime(2026, 12, 23, 18, 50, 0, tzinfo=msk).timestamp())
+    daily_start = end_ts - 29 * 86400
+    d1 = _make_bars([12.50 + i * 0.002 for i in range(30)], start_ts=daily_start, step_sec=86400)
+    d2 = _make_bars([12.28] * 30, start_ts=daily_start, step_sec=86400)
+
+    cfg = SpreadConfig(
+        mode="spread",
+        instrument1="CNY-3.27",
+        instrument2="CNYRUBF",
+        multiplier=1000.0,
+        spread_type="Divide",
+        mtf_enabled=False,
+        fv_enabled=True,
+        fv_rate_mode="auto",
+    )
+
+    short_b1 = _make_bars([12.51] * 10, start_ts=end_ts - 9 * 60, step_sec=60)
+    short_b2 = _make_bars([12.28] * 10, start_ts=end_ts - 9 * 60, step_sec=60)
+
+    long_b1 = _make_bars([12.51 + (i % 5) * 0.01 for i in range(500)], start_ts=end_ts - 499 * 60, step_sec=60)
+    long_b2 = _make_bars([12.28] * 500, start_ts=end_ts - 499 * 60, step_sec=60)
+
+    snap_short = compute_spread_snapshot(
+        short_b1, short_b2, cfg, expiry1="2027-03-18", is_perp2=True, daily_bars1=d1, daily_bars2=d2
+    )
+    snap_long = compute_spread_snapshot(
+        long_b1, long_b2, cfg, expiry1="2027-03-18", is_perp2=True, daily_bars1=d1, daily_bars2=d2
+    )
+    assert snap_short["fairValueInfo"]["fairRatePct"] == snap_long["fairValueInfo"]["fairRatePct"]
+    assert snap_short["fairValueInfo"]["fairPrice"] == snap_long["fairValueInfo"]["fairPrice"]

@@ -81,6 +81,7 @@ class SpreadHub:
         self._last_mtf_closed_bar: dict[str, int] = {}
         self._sent_funding_alerts: dict[tuple[str, str], str] = {}
         self._sent_funding_cbrf_alerts: dict[tuple[str, str], str] = {}
+        self._fv_daily_bars: dict[str, tuple[float, list[Bar]]] = {}
         self._ws_clients: dict[str, set[WebSocket]] = defaultdict(set)
         self._ws_active_panes: dict[WebSocket, set[str]] = {}
         self._dirty_panes: set[str] = set()
@@ -354,6 +355,21 @@ class SpreadHub:
         warmup = (max_tf // max(60, cfg.base_tf_sec)) * (max_len + 5)
         return min(6500, output_bars + warmup)
 
+    async def _ensure_fv_daily_bars(self, sym: str) -> None:
+        sym_up = sym.strip().upper()
+        if not sym_up:
+            return
+        now_m = time.monotonic()
+        cached = self._fv_daily_bars.get(sym_up)
+        if cached is not None and (now_m - cached[0]) < 14400.0:
+            return
+        try:
+            bars = await self._load_stream_history(sym_up, 86400, bars_count=60)
+            if bars:
+                self._fv_daily_bars[sym_up] = (time.monotonic(), bars)
+        except Exception as exc:
+            logger.debug("FV daily bars fetch failed for %s: %s", sym_up, exc)
+
     async def _load_stream_history(self, sym: str, tf: int, bars_count: int) -> list[Bar]:
         cached: list[Bar] = []
         if self._candle_cache is not None:
@@ -531,6 +547,8 @@ class SpreadHub:
                 await self._funding_monitor.ensure_initial(perp_syms)
             if cfg.mode != "single" and cfg.fv_enabled:
                 await self._funding_monitor.refresh_money_market_rates()
+                await self._ensure_fv_daily_bars(cfg.instrument1)
+                await self._ensure_fv_daily_bars(cfg.instrument2)
 
             fetched: list[tuple[tuple[str, int], list[Bar], bool]] = []
             for sym, tf, is_new in to_fetch:
@@ -694,6 +712,8 @@ class SpreadHub:
                 perp_ann_pct = self._funding_monitor.get_perpetual_annualized_funding(cfg.instrument1)
             elif m2.is_perpetual:
                 perp_ann_pct = self._funding_monitor.get_perpetual_annualized_funding(cfg.instrument2)
+            d1_entry = self._fv_daily_bars.get(cfg.instrument1.strip().upper())
+            d2_entry = self._fv_daily_bars.get(cfg.instrument2.strip().upper())
             snapshot = compute_spread_snapshot(
                 b1,
                 b2,
@@ -714,6 +734,8 @@ class SpreadHub:
                 is_perp1=m1.is_perpetual,
                 is_perp2=m2.is_perpetual,
                 perp_funding_ann_pct=perp_ann_pct,
+                daily_bars1=d1_entry[1] if d1_entry else None,
+                daily_bars2=d2_entry[1] if d2_entry else None,
             )
         self._snapshots[pane.id] = snapshot
         return snapshot
