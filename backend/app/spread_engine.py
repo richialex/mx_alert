@@ -83,6 +83,16 @@ class SpreadConfig:
     funding_alerts_enabled: bool = False
     funding_cbrf_alerts_enabled: bool = False
 
+    fv_enabled: bool = False
+    fv_visible: bool = True
+    fv_rate_mode: Literal["auto", "manual"] = "auto"
+    fv_manual_rate: float = 14.0
+    fv_rate_adj: float = 0.0
+    fv_dividends: float = 0.0
+    fv_show_band: bool = False
+    fv_band_pct: float = 1.5
+    fv_color: str = "#eab308"
+
     def is_mtf_level_enabled(self, level: int) -> bool:
         if not self.mtf_enabled or not self.mtf_alerts_enabled:
             return False
@@ -121,6 +131,12 @@ class SpreadConfig:
             cfg.spread_type = "Divide"
         if cfg.mode not in ("single", "spread"):
             cfg.mode = "spread"
+        if cfg.fv_rate_mode not in ("auto", "manual"):
+            cfg.fv_rate_mode = "auto"
+        cfg.fv_manual_rate = float(cfg.fv_manual_rate)
+        cfg.fv_rate_adj = float(cfg.fv_rate_adj)
+        cfg.fv_dividends = max(0.0, float(cfg.fv_dividends))
+        cfg.fv_band_pct = max(0.1, min(50.0, float(cfg.fv_band_pct)))
         return cfg
 
     def to_dict(self) -> dict[str, Any]:
@@ -383,6 +399,16 @@ def compute_single_snapshot(
     }
 
 
+def _parse_expiry_ts(expiry_date: str | None) -> int | None:
+    if not expiry_date:
+        return None
+    try:
+        dt = datetime.strptime(f"{expiry_date.strip()} 18:50:00", "%Y-%m-%d %H:%M:%S").replace(tzinfo=MSK)
+        return int(dt.timestamp())
+    except ValueError:
+        return None
+
+
 def compute_spread_snapshot(
     bars1: list[Bar],
     bars2: list[Bar],
@@ -397,6 +423,9 @@ def compute_spread_snapshot(
     funding: list[dict[str, Any]] | None = None,
     quote_bars: list[SpreadQuoteBar] | None = None,
     live_bid_ask: dict[str, float] | None = None,
+    expiry1: str | None = None,
+    expiry2: str | None = None,
+    mm_rates: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Exact 1-to-1 Python port of spread_mtf.md."""
     use_bid_ask = bool(cfg.show_bid_ask)
@@ -705,6 +734,124 @@ def compute_spread_snapshot(
         "market2": market2,
     }
 
+    last_price_val = effective_live_ba["mid"] if effective_live_ba else (last_candle["close"] if last_candle else None)
+
+    fair_value_out: dict[str, list[dict[str, Any]]] = {"mid": [], "upper": [], "lower": []}
+    fair_value_info: dict[str, Any] | None = None
+    if cfg.fv_enabled:
+        exp1_ts = _parse_expiry_ts(expiry1)
+        exp2_ts = _parse_expiry_ts(expiry2)
+        if exp1_ts is None and exp2_ts is None:
+            fair_value_info = {
+                "hasExpiry": False,
+                "fairPrice": None,
+                "diffPts": None,
+                "fairRatePct": None,
+                "impliedRatePct": None,
+                "daysToExpiry": None,
+                "expiryDate": None,
+                "rateSource": "",
+            }
+        else:
+            from .funding import resolve_auto_carry_rate
+
+            out_aligned = aligned[-len(candles_out):] if candles_out else []
+            latest_ts = out_aligned[-1][0] if out_aligned else aligned[-1][0]
+            t1_last = max(0.0, (exp1_ts - latest_ts) / 86400.0) if exp1_ts is not None else 0.0
+            t2_last = max(0.0, (exp2_ts - latest_ts) / 86400.0) if exp2_ts is not None else 0.0
+            net_days_last = t1_last - t2_last
+            primary_exp_date = expiry1 if (exp1_ts is not None and (exp2_ts is None or t1_last >= t2_last)) else expiry2
+
+            auto_rate_pct, auto_src = resolve_auto_carry_rate(
+                cfg.instrument1, cfg.instrument2, abs(net_days_last), mm_rates
+            )
+            if cfg.fv_rate_mode == "manual":
+                base_rate_pct = float(cfg.fv_manual_rate)
+                rate_src = f"Вручную {base_rate_pct:.2f}%"
+            else:
+                base_rate_pct = auto_rate_pct
+                rate_src = auto_src
+            eff_rate_pct = base_rate_pct + float(cfg.fv_rate_adj)
+            if cfg.fv_rate_adj != 0:
+                rate_src = f"{rate_src} ({cfg.fv_rate_adj:+.2f}%)"
+
+            div = float(cfg.fv_dividends)
+            mult = float(cfg.multiplier)
+
+            def _calc_fv_at(t_sec: int, px1: float, px2: float, rate_pct: float) -> float:
+                r = rate_pct / 100.0
+                dt1 = max(0.0, (exp1_ts - t_sec) / 86400.0) if exp1_ts is not None else 0.0
+                dt2 = max(0.0, (exp2_ts - t_sec) / 86400.0) if exp2_ts is not None else 0.0
+                if cfg.spread_type == "Divide":
+                    if exp1_ts is not None and exp2_ts is None:
+                        spot_adj = (px2 - div / max(1e-9, 1.0 + r * dt1 / 365.0)) if div > 0 else px2
+                        ratio = (1.0 + r * dt1 / 365.0) * (spot_adj / px2 if px2 != 0 else 1.0)
+                    elif exp2_ts is not None and exp1_ts is None:
+                        spot_adj = (px1 - div / max(1e-9, 1.0 + r * dt2 / 365.0)) if div > 0 else px1
+                        denom = (1.0 + r * dt2 / 365.0) * (spot_adj / px1 if px1 != 0 else 1.0)
+                        ratio = 1.0 / denom if denom != 0 else 1.0
+                    else:
+                        f1 = 1.0 + r * dt1 / 365.0
+                        f2 = 1.0 + r * dt2 / 365.0
+                        ratio = (f1 / f2) if f2 != 0 else 1.0
+                    return round(ratio * mult, 5)
+                else:
+                    if exp1_ts is not None and exp2_ts is None:
+                        diff = px2 * r * (dt1 / 365.0) - div
+                    elif exp2_ts is not None and exp1_ts is None:
+                        diff = -(px1 * r * (dt2 / 365.0) - div)
+                    else:
+                        ref_spot = px2 if px2 != 0 else px1
+                        diff = ref_spot * r * ((dt1 - dt2) / 365.0)
+                    return round(diff * mult, 5)
+
+            mid_pts: list[dict[str, Any]] = []
+            up_pts: list[dict[str, Any]] = []
+            lo_pts: list[dict[str, Any]] = []
+            band = float(cfg.fv_band_pct)
+            for ts_i, b1_i, b2_i in out_aligned:
+                m_val = _calc_fv_at(ts_i, b1_i.close, b2_i.close, eff_rate_pct)
+                mid_pts.append({"time": ts_i, "value": m_val})
+                if cfg.fv_show_band:
+                    b_a = _calc_fv_at(ts_i, b1_i.close, b2_i.close, eff_rate_pct + band)
+                    b_b = _calc_fv_at(ts_i, b1_i.close, b2_i.close, eff_rate_pct - band)
+                    up_pts.append({"time": ts_i, "value": max(b_a, b_b)})
+                    lo_pts.append({"time": ts_i, "value": min(b_a, b_b)})
+
+            fair_value_out = {"mid": mid_pts, "upper": up_pts, "lower": lo_pts}
+            fair_px_last = mid_pts[-1]["value"] if mid_pts else None
+            diff_pts = (
+                round(last_price_val - fair_px_last, 5)
+                if (last_price_val is not None and fair_px_last is not None)
+                else None
+            )
+
+            implied_pct: float | None = None
+            if last_price_val is not None and abs(net_days_last) >= 0.5:
+                if cfg.spread_type == "Divide" and mult != 0:
+                    ratio_mkt = last_price_val / mult
+                    if exp1_ts is not None and exp2_ts is None:
+                        implied_pct = round(((ratio_mkt - 1.0) * (365.0 / t1_last)) * 100.0, 2)
+                    elif exp2_ts is not None and exp1_ts is None:
+                        implied_pct = round((((1.0 / ratio_mkt) - 1.0) * (365.0 / t2_last)) * 100.0, 2) if ratio_mkt != 0 else None
+                    else:
+                        implied_pct = round(((ratio_mkt - 1.0) * (365.0 / net_days_last)) * 100.0, 2)
+                else:
+                    ref_spot = p2 if (exp1_ts is not None and exp2_ts is None) else p1
+                    if ref_spot != 0 and mult != 0:
+                        implied_pct = round((((last_price_val / mult) / ref_spot) * (365.0 / net_days_last)) * 100.0, 2)
+
+            fair_value_info = {
+                "hasExpiry": True,
+                "fairPrice": fair_px_last,
+                "diffPts": diff_pts,
+                "fairRatePct": round(eff_rate_pct, 2),
+                "impliedRatePct": implied_pct,
+                "daysToExpiry": round(abs(net_days_last), 1),
+                "expiryDate": primary_exp_date,
+                "rateSource": rate_src,
+            }
+
     return {
         "candles": candles_out,
         "exitCandles": exit_candles_out if use_bid_ask else [],
@@ -726,7 +873,7 @@ def compute_spread_snapshot(
         "htfCandles": htf_list,
         "bgSignals": bg_signals,
         "table": last_table,
-        "lastPrice": effective_live_ba["mid"] if effective_live_ba else (last_candle["close"] if last_candle else None),
+        "lastPrice": last_price_val,
         "lastBarLow": last_candle["low"] if last_candle else None,
         "lastBarHigh": last_candle["high"] if last_candle else None,
         "transitions": last_transitions,
@@ -735,6 +882,8 @@ def compute_spread_snapshot(
         "closedPrice": closed_price,
         "legs": legs_info,
         "funding": funding or [],
+        "fairValue": fair_value_out,
+        "fairValueInfo": fair_value_info,
     }
 
 
@@ -770,6 +919,11 @@ def extract_pane_tick(snapshot: dict[str, Any]) -> dict[str, Any]:
     bg_signals = snapshot.get("bgSignals") or []
     last_bg = bg_signals[-1] if (bg_signals and last_ts is not None and bg_signals[-1]["time"] == last_ts) else None
 
+    fv_tick: dict[str, Any] = {}
+    for k, pts in (snapshot.get("fairValue") or {}).items():
+        if pts and (last_ts is None or pts[-1]["time"] == last_ts):
+            fv_tick[k] = pts[-1]
+
     return {
         "candle": last_candle,
         "exitCandle": last_exit_candle,
@@ -782,4 +936,6 @@ def extract_pane_tick(snapshot: dict[str, Any]) -> dict[str, Any]:
         "lastPrice": snapshot.get("lastPrice"),
         "legs": snapshot.get("legs"),
         "funding": snapshot.get("funding") or [],
+        "fairValue": fv_tick if fv_tick else None,
+        "fairValueInfo": snapshot.get("fairValueInfo"),
     }

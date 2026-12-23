@@ -127,6 +127,50 @@ _OFFLINE_SEED_FUNDING: dict[str, dict[str, Any]] = {
 }
 
 
+_DEFAULT_MM_RATES: dict[str, float] = {
+    "RUSFAR": 13.75,
+    "RUSFAR1M": 14.04,
+    "RUSFAR3M": 14.27,
+    "RUSFARCNY": 2.16,
+    "RUSFARUSD": 1.86,
+}
+
+
+def resolve_auto_carry_rate(
+    sym1: str,
+    sym2: str,
+    days_to_expiry: float,
+    rates: dict[str, float] | None = None,
+) -> tuple[float, str]:
+    """Return (annualized_carry_pct, source_label) for a spread pair using MOEX RUSFAR rates."""
+    r_map = {**_DEFAULT_MM_RATES, **(rates or {})}
+    if days_to_expiry > 45:
+        rub_key = "RUSFAR3M"
+    elif days_to_expiry > 14:
+        rub_key = "RUSFAR1M"
+    else:
+        rub_key = "RUSFAR"
+    r_rub = float(r_map.get(rub_key, _DEFAULT_MM_RATES["RUSFAR3M"]))
+
+    s1 = sym1.strip().upper()
+    s2 = sym2.strip().upper()
+    fx_label: str | None = None
+    r_fx = 0.0
+    if any(x.startswith(("CNY", "CR")) for x in (s1, s2)):
+        r_fx = float(r_map.get("RUSFARCNY", _DEFAULT_MM_RATES["RUSFARCNY"]))
+        fx_label = f"RUSFARCNY {r_fx:.2f}%"
+    elif any(x.startswith(("SI", "USD")) for x in (s1, s2)):
+        r_fx = float(r_map.get("RUSFARUSD", _DEFAULT_MM_RATES["RUSFARUSD"]))
+        fx_label = f"RUSFARUSD {r_fx:.2f}%"
+    elif any(x.startswith(("EU", "EUR")) for x in (s1, s2)):
+        r_fx = 2.5
+        fx_label = "EUR ~2.50%"
+
+    net = round(r_rub - r_fx, 2)
+    label = f"{rub_key} {r_rub:.2f}% − {fx_label}" if fx_label else f"{rub_key} {r_rub:.2f}%"
+    return net, label
+
+
 def apply_moex_swap_caps(d: float, ref_price: float, k1: float, k2: float) -> float:
     """Apply MOEX perpetual futures K1 dead-zone and K2 daily cap to average basis D."""
     if ref_price <= 0:
@@ -176,6 +220,7 @@ class FundingMonitor:
     MD_TTL_CLEARING = 30.0
     HIST_TTL = 14400.0
     INTRADAY_TTL = 300.0
+    MM_TTL = 1800.0
     ERROR_BACKOFF = 600.0
     MIN_REQ_GAP = 0.5
 
@@ -190,6 +235,45 @@ class FundingMonitor:
         self._rates_cache: dict[str, Any] = {}
         self._rates_fetched_at: float = 0.0
         self._rates_backoff_until: float = 0.0
+        self._mm_rates: dict[str, float] = dict(_DEFAULT_MM_RATES)
+        self._mm_fetched_at: float = 0.0
+        self._mm_backoff_until: float = 0.0
+
+    def get_money_market_rates(self) -> dict[str, float]:
+        return dict(self._mm_rates)
+
+    async def refresh_money_market_rates(self) -> dict[str, float]:
+        if not self._enable_network:
+            return dict(self._mm_rates)
+        now_mono = time.monotonic()
+        if (
+            self._mm_fetched_at > 0 and now_mono - self._mm_fetched_at < self.MM_TTL
+        ) or now_mono < self._mm_backoff_until:
+            return dict(self._mm_rates)
+        try:
+            payload = await self._throttled_get_json(
+                "http://iss.moex.com/iss/engines/stock/markets/index/boards/MMIX/securities.json",
+                {"iss.meta": "off", "iss.only": "marketdata"},
+            )
+            md_blk = payload.get("marketdata", {})
+            cols: list[str] = md_blk.get("columns", [])
+            rows: list[list[Any]] = md_blk.get("data", [])
+            if "SECID" in cols and "CURRENTVALUE" in cols:
+                i_sec = cols.index("SECID")
+                i_val = cols.index("CURRENTVALUE")
+                updated: dict[str, float] = {}
+                for row in rows:
+                    sec = str(row[i_sec] or "").upper()
+                    val = row[i_val]
+                    if sec in _DEFAULT_MM_RATES and val is not None:
+                        updated[sec] = float(val)
+                if updated:
+                    self._mm_rates.update(updated)
+            self._mm_fetched_at = time.monotonic()
+        except Exception as exc:
+            self._mm_backoff_until = time.monotonic() + self.ERROR_BACKOFF
+            logger.debug("MOEX MMIX RUSFAR fetch failed: %s", exc)
+        return dict(self._mm_rates)
 
     async def close(self) -> None:
         if self._http is not None:

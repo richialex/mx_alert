@@ -270,6 +270,7 @@ class SpreadHub:
 
     async def _warmup_panes(self) -> None:
         await self._lot_registry.refresh_all()
+        await self._funding_monitor.refresh_money_market_rates()
         for pane in self._db.get_all_panes():
             if self._closed:
                 return
@@ -528,6 +529,8 @@ class SpreadHub:
                 perp_syms.append(cfg.instrument2)
             if perp_syms:
                 await self._funding_monitor.ensure_initial(perp_syms)
+            if cfg.mode != "single" and cfg.fv_enabled:
+                await self._funding_monitor.refresh_money_market_rates()
 
             fetched: list[tuple[tuple[str, int], list[Bar], bool]] = []
             for sym, tf, is_new in to_fetch:
@@ -700,6 +703,9 @@ class SpreadHub:
                 funding=funding,
                 quote_bars=self._pair_quote_bars.get(pk),
                 live_bid_ask=self._live_bid_ask_locked(cfg),
+                expiry1=m1.last_trade_date,
+                expiry2=m2.last_trade_date,
+                mm_rates=self._funding_monitor.get_money_market_rates(),
             )
         self._snapshots[pane.id] = snapshot
         return snapshot

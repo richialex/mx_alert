@@ -136,6 +136,31 @@ class InstrumentMeta:
     value_multiplier: float
     open_interest: float = 0.0
     is_perpetual: bool = False
+    last_trade_date: str | None = None
+
+
+def _estimate_expiry_from_symbol(sym_up: str) -> str | None:
+    """Estimate MOEX FORTS expiry date (3rd Thursday of M.YY) when network metadata is unavailable."""
+    m = _FUTURES_DOT_RE.match(sym_up)
+    if not m:
+        return None
+    try:
+        # Match trailing -M.YY
+        parts = sym_up.rsplit("-", 1)
+        if len(parts) != 2:
+            return None
+        mm_str, yy_str = parts[1].split(".")
+        month = int(mm_str)
+        year = 2000 + int(yy_str)
+        if not (1 <= month <= 12):
+            return None
+        d = datetime(year, month, 1)
+        # First Thursday (weekday 3)
+        days_to_thu = (3 - d.weekday()) % 7
+        third_thu = 1 + days_to_thu + 14
+        return f"{year:04d}-{month:02d}-{third_thu:02d}"
+    except Exception:
+        return None
 
 
 def _split_board_prefix(raw: str) -> tuple[str | None, str]:
@@ -211,6 +236,7 @@ class InstrumentRegistry:
         for sym, secid, lot_vol, val_mult, name, oi in DEFAULT_FUTURES_SEED:
             sym_up = sym.upper()
             secid_up = secid.upper()
+            is_perp = _is_perpetual_future(secid_up, sym_up)
             meta = InstrumentMeta(
                 symbol=sym_up,
                 secid=secid,
@@ -221,7 +247,8 @@ class InstrumentRegistry:
                 lot_size=lot_vol,
                 value_multiplier=val_mult,
                 open_interest=oi,
-                is_perpetual=_is_perpetual_future(secid_up, sym_up),
+                is_perpetual=is_perp,
+                last_trade_date=None if is_perp else _estimate_expiry_from_symbol(sym_up),
             )
             self._register(meta)
 
@@ -238,6 +265,7 @@ class InstrumentRegistry:
                 return found
 
         if explicit_board == "RFUD" or (explicit_board is None and _looks_like_futures(code_up)):
+            is_perp = _is_perpetual_future(code_up, code_up)
             return InstrumentMeta(
                 symbol=code_up,
                 secid=code.strip(),
@@ -248,7 +276,8 @@ class InstrumentRegistry:
                 lot_size=1,
                 value_multiplier=1.0,
                 open_interest=0.0,
-                is_perpetual=_is_perpetual_future(code_up, code_up),
+                is_perpetual=is_perp,
+                last_trade_date=None if is_perp else _estimate_expiry_from_symbol(code_up),
             )
 
         board = explicit_board or self._default_board
@@ -382,6 +411,7 @@ class InstrumentRegistry:
                         val_mult = (stepprice / minstep) if (minstep > 0 and stepprice > 0) else float(lot_vol)
                         oi = float(row[i_oi] or 0.0) if (i_oi >= 0 and row[i_oi] is not None) else 0.0
                         secname = str(row[i_full] or "").strip() if i_full >= 0 else shortname
+                        is_perp = _is_perpetual_future(secid_exact.upper(), short_up, last_trade)
                         self._register(
                             InstrumentMeta(
                                 symbol=short_up,
@@ -393,7 +423,8 @@ class InstrumentRegistry:
                                 lot_size=lot_vol,
                                 value_multiplier=val_mult,
                                 open_interest=oi,
-                                is_perpetual=_is_perpetual_future(secid_exact.upper(), short_up, last_trade),
+                                is_perpetual=is_perp,
+                                last_trade_date=None if is_perp else (last_trade or _estimate_expiry_from_symbol(short_up)),
                             )
                         )
                 self._board_loaded.add(clean_board)

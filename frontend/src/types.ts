@@ -105,6 +105,16 @@ export interface SpreadConfig {
   show_bid_ask?: boolean;
   funding_alerts_enabled?: boolean;
   funding_cbrf_alerts_enabled?: boolean;
+
+  fv_enabled?: boolean;
+  fv_visible?: boolean;
+  fv_rate_mode?: 'auto' | 'manual';
+  fv_manual_rate?: number;
+  fv_rate_adj?: number;
+  fv_dividends?: number;
+  fv_show_band?: boolean;
+  fv_band_pct?: number;
+  fv_color?: string;
 }
 
 export interface TabInfo {
@@ -277,6 +287,17 @@ export interface FundingItem {
   events?: FundingEvent[];
 }
 
+export interface FairValueInfo {
+  hasExpiry: boolean;
+  fairPrice: number | null;
+  diffPts: number | null;
+  fairRatePct: number | null;
+  impliedRatePct: number | null;
+  daysToExpiry: number | null;
+  expiryDate: string | null;
+  rateSource: string;
+}
+
 export interface SpreadSnapshot {
   _syncSeq?: number;
   candles: OhlcPoint[];
@@ -303,6 +324,12 @@ export interface SpreadSnapshot {
   transitions: Array<{ direction: 'up' | 'down'; level: number }>;
   legs?: SpreadLegsInfo | null;
   funding?: FundingItem[];
+  fairValue?: {
+    mid: LinePoint[];
+    upper: LinePoint[];
+    lower: LinePoint[];
+  };
+  fairValueInfo?: FairValueInfo | null;
 }
 
 export interface PaneTickPayload {
@@ -317,6 +344,12 @@ export interface PaneTickPayload {
   lastPrice: number | null;
   legs?: SpreadLegsInfo | null;
   funding?: FundingItem[];
+  fairValue?: {
+    mid?: LinePoint;
+    upper?: LinePoint;
+    lower?: LinePoint;
+  } | null;
+  fairValueInfo?: FairValueInfo | null;
 }
 
 export interface WorkspaceResponse {

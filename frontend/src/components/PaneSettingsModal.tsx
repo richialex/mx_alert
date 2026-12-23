@@ -5,7 +5,7 @@ import { TickerAutocomplete } from './TickerAutocomplete';
 
 interface Props {
   pane: PaneInfo;
-  section?: 'pair' | 'mtf';
+  section?: 'pair' | 'mtf' | 'fv';
   onClose: () => void;
   onSave: (paneId: string, config: SpreadConfig) => Promise<void>;
 }
@@ -22,11 +22,19 @@ const TF_OPTIONS = [
 
 export const PaneSettingsModal: React.FC<Props> = ({ pane, section = 'pair', onClose, onSave }) => {
   const isMtfSection = section === 'mtf' && pane.config.mode !== 'single';
+  const isFvSection = section === 'fv' && pane.config.mode !== 'single';
   const [form, setForm] = useState<SpreadConfig>({
     ...pane.config,
     mtf_alert_lvl1: pane.config.mtf_alert_lvl1 ?? true,
     mtf_alert_lvl2: pane.config.mtf_alert_lvl2 ?? true,
     mtf_alert_lvl3: pane.config.mtf_alert_lvl3 ?? true,
+    fv_rate_mode: pane.config.fv_rate_mode ?? 'auto',
+    fv_manual_rate: pane.config.fv_manual_rate ?? 14.0,
+    fv_rate_adj: pane.config.fv_rate_adj ?? 0.0,
+    fv_dividends: pane.config.fv_dividends ?? 0.0,
+    fv_show_band: pane.config.fv_show_band ?? false,
+    fv_band_pct: pane.config.fv_band_pct ?? 1.5,
+    fv_color: pane.config.fv_color ?? '#eab308',
   });
   const [saving, setSaving] = useState(false);
 
@@ -54,7 +62,9 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, section = 'pair', onC
       <div className={isMtfSection ? 'modal-card' : 'modal-card modal-card-sm'} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h3>
-            {isMtfSection
+            {isFvSection
+              ? `Справедливый спред (Fair Value) — ${form.instrument1}/${form.instrument2}`
+              : isMtfSection
               ? `Настройки индикатора MTF — ${form.instrument1}/${form.instrument2}`
               : form.mode === 'single'
               ? `Настройки графика — окно #${pane.slotIndex + 1}`
@@ -66,7 +76,103 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, section = 'pair', onC
         </div>
 
         <form onSubmit={handleSubmit} className="modal-body">
-          {!isMtfSection ? (
+          {isFvSection ? (
+            <>
+              <div className="settings-section">
+                <div className="section-title">1. Ставка фондирования (Cost of Carry)</div>
+                <div className="grid-2">
+                  <label className="field">
+                    <span>Источник ставки</span>
+                    <select
+                      value={form.fv_rate_mode ?? 'auto'}
+                      onChange={(e) => set('fv_rate_mode', e.target.value as 'auto' | 'manual')}
+                    >
+                      <option value="auto">Авто (RUSFAR MOEX)</option>
+                      <option value="manual">Вручную (% годовых)</option>
+                    </select>
+                  </label>
+                  {(form.fv_rate_mode ?? 'auto') === 'manual' ? (
+                    <label className="field">
+                      <span>Ставка (% годовых)</span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        value={form.fv_manual_rate ?? 14}
+                        onChange={(e) => set('fv_manual_rate', Number(e.target.value))}
+                      />
+                    </label>
+                  ) : (
+                    <label className="field">
+                      <span>Поправка к ставке (±% год.)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={form.fv_rate_adj ?? 0}
+                        onChange={(e) => set('fv_rate_adj', Number(e.target.value))}
+                      />
+                    </label>
+                  )}
+                  {(form.fv_rate_mode ?? 'auto') === 'manual' && (
+                    <label className="field">
+                      <span>Поправка к ставке (±% год.)</span>
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={form.fv_rate_adj ?? 0}
+                        onChange={(e) => set('fv_rate_adj', Number(e.target.value))}
+                      />
+                    </label>
+                  )}
+                  <label className="field">
+                    <span>Дивиденды до экспирации (₽)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.1"
+                      value={form.fv_dividends ?? 0}
+                      onChange={(e) => set('fv_dividends', Math.max(0, Number(e.target.value) || 0))}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <div className="section-title">2. Отображение и коридор</div>
+                <div className="grid-2">
+                  <label className="field">
+                    <span>Цвет линии</span>
+                    <input
+                      type="color"
+                      value={form.fv_color ?? '#eab308'}
+                      onChange={(e) => set('fv_color', e.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Ширина коридора (±% год.)</span>
+                    <input
+                      type="number"
+                      min={0.1}
+                      max={50}
+                      step="0.1"
+                      value={form.fv_band_pct ?? 1.5}
+                      onChange={(e) => set('fv_band_pct', Number(e.target.value) || 1.5)}
+                      disabled={!(form.fv_show_band ?? false)}
+                    />
+                  </label>
+                </div>
+                <div className="checks-row" style={{ marginTop: 8 }}>
+                  <label className="checkbox-inline">
+                    <input
+                      type="checkbox"
+                      checked={form.fv_show_band ?? false}
+                      onChange={(e) => set('fv_show_band', e.target.checked)}
+                    />
+                    <span>Показать линии коридора (±% годовых от справедливой)</span>
+                  </label>
+                </div>
+              </div>
+            </>
+          ) : !isMtfSection ? (
             form.mode === 'single' ? (
               <div className="settings-section">
                 <div className="section-title">Инструмент</div>

@@ -79,6 +79,15 @@ def default_pane_config(
         "show_bid_ask": True,
         "funding_alerts_enabled": False,
         "funding_cbrf_alerts_enabled": False,
+        "fv_enabled": False,
+        "fv_visible": True,
+        "fv_rate_mode": "auto",
+        "fv_manual_rate": 14.0,
+        "fv_rate_adj": 0.0,
+        "fv_dividends": 0.0,
+        "fv_show_band": False,
+        "fv_band_pct": 1.5,
+        "fv_color": "#eab308",
     }
 
 

@@ -96,7 +96,7 @@ export function App() {
   const [drawings, setDrawings] = useState<DrawingInfo[]>([]);
   const [snapshots, setSnapshots] = useState<Record<string, SpreadSnapshot>>({});
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
-  const [editingPane, setEditingPane] = useState<{ pane: PaneInfo; section: 'pair' | 'mtf' } | null>(null);
+  const [editingPane, setEditingPane] = useState<{ pane: PaneInfo; section: 'pair' | 'mtf' | 'fv' } | null>(null);
   const [pinnedTfs, setPinnedTfs] = useState<number[]>(getInitialPinnedTfs);
   const [confirmClosePane, setConfirmClosePane] = useState<PaneInfo | null>(null);
   const [draggingPaneId, setDraggingPaneId] = useState<string | null>(null);
@@ -816,6 +816,21 @@ export function App() {
     setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
   }, []);
 
+  const handleToggleFv = useCallback(async (paneId: string, enabled: boolean) => {
+    const res = await api.updatePaneConfig(paneId, {
+      fv_enabled: enabled,
+      ...(enabled ? { fv_visible: true } : {}),
+    });
+    setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
+    setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
+  }, []);
+
+  const handleToggleFvVisible = useCallback(async (paneId: string, visible: boolean) => {
+    const res = await api.updatePaneConfig(paneId, { fv_visible: visible });
+    setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
+    setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
+  }, []);
+
   const handleToggleBidAsk = useCallback(async (paneId: string, showBidAsk: boolean) => {
     const res = await api.updatePaneConfig(paneId, { show_bid_ask: showBidAsk });
     setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
@@ -1089,6 +1104,10 @@ export function App() {
     (p: PaneInfo) => setEditingPane({ pane: p, section: 'mtf' }),
     [],
   );
+  const handleOpenFvSettings = useCallback(
+    (p: PaneInfo) => setEditingPane({ pane: p, section: 'fv' }),
+    [],
+  );
   const handleRequestDeletePane = useCallback((paneId: string) => {
     setPanes((curr) => {
       const target = curr.find((p) => p.id === paneId) ?? null;
@@ -1245,12 +1264,15 @@ export function App() {
                 onQuickEditPair={handleQuickEditPair}
                 onOpenSettings={handleOpenSettings}
                 onOpenMtfSettings={handleOpenMtfSettings}
+                onOpenFvSettings={handleOpenFvSettings}
                 onDeletePane={handleRequestDeletePane}
                 onChangeTf={handleChangeTf}
                 pinnedTfs={pinnedTfs}
                 onTogglePinTf={handleTogglePinTf}
                 onToggleMtf={handleToggleMtf}
                 onToggleMtfVisible={handleToggleMtfVisible}
+                onToggleFv={handleToggleFv}
+                onToggleFvVisible={handleToggleFvVisible}
                 onToggleBidAsk={handleToggleBidAsk}
                 onToggleFundingAlert={handleToggleFundingAlert}
                 onToggleFundingCbrfAlert={handleToggleFundingCbrfAlert}

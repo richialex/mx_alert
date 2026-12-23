@@ -37,6 +37,7 @@ import {
   DrawingInfo,
   DrawingKind,
   DrawingTool,
+  FairValueInfo,
   FundingItem,
   HtfCandle,
   InfoTableData,
@@ -88,12 +89,15 @@ interface Props {
   onQuickEditPair: (pane: PaneInfo) => void;
   onOpenSettings: (pane: PaneInfo) => void;
   onOpenMtfSettings: (pane: PaneInfo) => void;
+  onOpenFvSettings: (pane: PaneInfo) => void;
   onDeletePane: (paneId: string) => void;
   onChangeTf: (paneId: string, baseTfSec: number) => void;
   pinnedTfs: number[];
   onTogglePinTf: (sec: number) => void;
   onToggleMtf: (paneId: string, enabled: boolean) => void;
   onToggleMtfVisible: (paneId: string, visible: boolean) => void;
+  onToggleFv: (paneId: string, enabled: boolean) => void;
+  onToggleFvVisible: (paneId: string, visible: boolean) => void;
   onToggleBidAsk: (paneId: string, showBidAsk: boolean) => void;
   onToggleFundingAlert: (paneId: string, enabled: boolean) => void;
   onToggleFundingCbrfAlert: (paneId: string, enabled: boolean) => void;
@@ -268,6 +272,25 @@ interface LiveOverlayState {
   table: InfoTableData | null;
   legs: SpreadLegsInfo | null;
   funding: FundingItem[] | undefined;
+  fairValueInfo: FairValueInfo | null | undefined;
+}
+
+function sameFairValueInfo(
+  a: FairValueInfo | null | undefined,
+  b: FairValueInfo | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.hasExpiry === b.hasExpiry &&
+    a.fairPrice === b.fairPrice &&
+    a.diffPts === b.diffPts &&
+    a.fairRatePct === b.fairRatePct &&
+    a.impliedRatePct === b.impliedRatePct &&
+    a.daysToExpiry === b.daysToExpiry &&
+    a.expiryDate === b.expiryDate &&
+    a.rateSource === b.rateSource
+  );
 }
 
 function sameTable(a: InfoTableData | null, b: InfoTableData | null): boolean {
@@ -344,12 +367,15 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   onQuickEditPair,
   onOpenSettings,
   onOpenMtfSettings,
+  onOpenFvSettings,
   onDeletePane,
   onChangeTf,
   pinnedTfs,
   onTogglePinTf,
   onToggleMtf,
   onToggleMtfVisible,
+  onToggleFv,
+  onToggleFvVisible,
   onToggleBidAsk,
   onToggleFundingAlert,
   onToggleFundingCbrfAlert,
@@ -375,6 +401,9 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   const lastExitTimeRef = useRef<number | null>(null);
   const bbRefs = useRef<Record<string, ISeriesApi<'Line'>>>({});
   const htfBasisRefs = useRef<Record<string, ISeriesApi<'Line'>>>({});
+  const fvLineRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const fvUpperRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const fvLowerRef = useRef<ISeriesApi<'Line'> | null>(null);
   const htfPrimitiveRef = useRef<HtfCandlesPrimitive | null>(null);
   const sessionPrimitiveRef = useRef<SessionBreaksPrimitive | null>(null);
   const bgPrimitiveRef = useRef<SignalBgPrimitive | null>(null);
@@ -470,6 +499,8 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   const isLight = theme === 'light';
   const mtfEnabled = !isSingle && (cfg.mtf_enabled ?? true);
   const showMtfVisuals = mtfEnabled && (cfg.mtf_visible ?? true);
+  const fvEnabled = !isSingle && (cfg.fv_enabled ?? false);
+  const showFvVisuals = fvEnabled && (cfg.fv_visible ?? true);
   const cfgRef = useRef<SpreadConfig>(cfg);
   cfgRef.current = cfg;
 
@@ -664,6 +695,18 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
       tf2: makeLine('#3b82f6', 2, LineStyle.Dotted),
       tf3: makeLine('#f97316', 2, LineStyle.Dotted),
     };
+
+    fvLineRef.current = chart.addLineSeries({
+      color: '#eab308',
+      lineWidth: 2,
+      lineStyle: LineStyle.Dashed,
+      priceLineVisible: false,
+      lastValueVisible: true,
+      crosshairMarkerVisible: false,
+      title: 'Fair',
+    });
+    fvUpperRef.current = makeLine('rgba(234, 179, 8, 0.55)', 1, LineStyle.Dotted);
+    fvLowerRef.current = makeLine('rgba(234, 179, 8, 0.55)', 1, LineStyle.Dotted);
 
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
@@ -1895,10 +1938,20 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     hb.tf1?.applyOptions({ color: cfg.bcol1, visible: showMtfLines && cfg.bb_t1 && cfg.show_mid });
     hb.tf2?.applyOptions({ color: cfg.bcol2, visible: showMtfLines && cfg.bb_t2 && cfg.show_mid });
     hb.tf3?.applyOptions({ color: cfg.bcol3, visible: showMtfLines && cfg.bb_t3 && cfg.show_mid });
+
+    const showFvLines = cfg.mode !== 'single' && (cfg.fv_enabled ?? false) && (cfg.fv_visible ?? true);
+    const fvCol = cfg.fv_color || '#eab308';
+    fvLineRef.current?.applyOptions({ color: fvCol, visible: showFvLines });
+    fvUpperRef.current?.applyOptions({ color: fvCol, visible: showFvLines && (cfg.fv_show_band ?? false) });
+    fvLowerRef.current?.applyOptions({ color: fvCol, visible: showFvLines && (cfg.fv_show_band ?? false) });
   }, [
     cfg.mode,
     cfg.mtf_enabled,
     cfg.mtf_visible,
+    cfg.fv_enabled,
+    cfg.fv_visible,
+    cfg.fv_color,
+    cfg.fv_show_band,
     cfg.main_col,
     cfg.show_main,
     cfg.line1,
@@ -1976,10 +2029,11 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
     candlesRef.current = snapshot.candles.slice();
     const showSpreadOverlays = cfg.mode !== 'single';
     const showMtf = showSpreadOverlays && (cfg.mtf_enabled ?? true) && (cfg.mtf_visible ?? true);
+    const showFv = showSpreadOverlays && (cfg.fv_enabled ?? false) && (cfg.fv_visible ?? true);
     bgSignalsRef.current = showMtf ? snapshot.bgSignals.slice() : [];
     htfCandlesRef.current = showMtf ? snapshot.htfCandles.slice() : [];
     fundingRef.current = snapshot.funding ? snapshot.funding.slice() : [];
-    const sig = `${cfg.mode}|${cfg.mtf_enabled ?? true}|${cfg.mtf_visible ?? true}|${cfg.instrument1}|${cfg.instrument2}|${cfg.base_tf_sec}|${cfg.spread_type}|${cfg.multiplier}|${cfg.show_bid_ask ?? true}|${cfg.len1}|${cfg.len2}|${cfg.len3}|${cfg.mult1}|${cfg.mult2}|${cfg.mult3}|${cfg.tf1_sec}|${cfg.tf2_sec}|${cfg.tf3_sec}|${cfg.show1}|${cfg.show2}|${cfg.show3}|${cfg.line1}|${cfg.line2}|${cfg.line3}|${cfg.show_main}|${cfg.show_mid}|${cfg.bb_t1}|${cfg.bb_t2}|${cfg.bb_t3}|${snapshot._syncSeq ?? 0}`;
+    const sig = `${cfg.mode}|${cfg.mtf_enabled ?? true}|${cfg.mtf_visible ?? true}|${cfg.fv_enabled ?? false}|${cfg.fv_visible ?? true}|${cfg.fv_rate_mode ?? 'auto'}|${cfg.fv_manual_rate ?? 14}|${cfg.fv_rate_adj ?? 0}|${cfg.fv_dividends ?? 0}|${cfg.fv_show_band ?? false}|${cfg.fv_band_pct ?? 1.5}|${cfg.instrument1}|${cfg.instrument2}|${cfg.base_tf_sec}|${cfg.spread_type}|${cfg.multiplier}|${cfg.show_bid_ask ?? true}|${cfg.len1}|${cfg.len2}|${cfg.len3}|${cfg.mult1}|${cfg.mult2}|${cfg.mult3}|${cfg.tf1_sec}|${cfg.tf2_sec}|${cfg.tf3_sec}|${cfg.show1}|${cfg.show2}|${cfg.show3}|${cfg.line1}|${cfg.line2}|${cfg.line3}|${cfg.show_main}|${cfg.show_mid}|${cfg.bb_t1}|${cfg.bb_t2}|${cfg.bb_t3}|${snapshot._syncSeq ?? 0}`;
 
     const bb = bbRefs.current;
     const hb = htfBasisRefs.current;
@@ -2018,6 +2072,18 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
         updateLastLine(hb.tf2, snapshot.htfBasis.tf2);
         updateLastLine(hb.tf3, snapshot.htfBasis.tf3);
       }
+      if (showFv && snapshot.fairValue) {
+        const updateLastLine = (line: ISeriesApi<'Line'> | null, pts: Array<{ time: number; value: number }> | undefined) => {
+          if (!line || !pts || pts.length === 0) return;
+          const pt = pts[pts.length - 1];
+          line.update({ time: pt.time as Time, value: pt.value });
+        };
+        updateLastLine(fvLineRef.current, snapshot.fairValue.mid);
+        if (cfg.fv_show_band) {
+          updateLastLine(fvUpperRef.current, snapshot.fairValue.upper);
+          updateLastLine(fvLowerRef.current, snapshot.fairValue.lower);
+        }
+      }
       lastRenderedRef.current = {
         sig,
         count: candles.length,
@@ -2050,6 +2116,14 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
       hb.tf1?.setData(showMtf ? toLineData(snapshot.htfBasis.tf1) : []);
       hb.tf2?.setData(showMtf ? toLineData(snapshot.htfBasis.tf2) : []);
       hb.tf3?.setData(showMtf ? toLineData(snapshot.htfBasis.tf3) : []);
+
+      fvLineRef.current?.setData(showFv && snapshot.fairValue ? toLineData(snapshot.fairValue.mid) : []);
+      fvUpperRef.current?.setData(
+        showFv && (cfg.fv_show_band ?? false) && snapshot.fairValue ? toLineData(snapshot.fairValue.upper) : [],
+      );
+      fvLowerRef.current?.setData(
+        showFv && (cfg.fv_show_band ?? false) && snapshot.fairValue ? toLineData(snapshot.fairValue.lower) : [],
+      );
 
       if (lastCandle && firstCandle) {
         lastRenderedRef.current = {
@@ -2198,6 +2272,17 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
           updateLinePt(hb.tf3, tick.htfBasis.tf3);
         }
 
+        if ((curCfg.fv_enabled ?? false) && (curCfg.fv_visible ?? true) && tick.fairValue) {
+          const updateFvPt = (line: ISeriesApi<'Line'> | null, pt: { time: number; value: number } | undefined) => {
+            if (line && pt) line.update({ time: pt.time as Time, value: pt.value });
+          };
+          updateFvPt(fvLineRef.current, tick.fairValue.mid);
+          if (curCfg.fv_show_band) {
+            updateFvPt(fvUpperRef.current, tick.fairValue.upper);
+            updateFvPt(fvLowerRef.current, tick.fairValue.lower);
+          }
+        }
+
         if (exitSeries && tick.exitCandle) {
           const prevExitTime = lastExitTimeRef.current;
           if (!lastExitWasEmptyRef.current && prevExitTime !== null && tick.exitCandle.time >= prevExitTime) {
@@ -2297,12 +2382,14 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
         const nextTable = tick.table !== undefined ? tick.table : (prev?.table ?? null);
         const nextLegs = tick.legs !== undefined ? tick.legs : (prev?.legs ?? null);
         const nextFunding = tick.funding !== undefined ? tick.funding : prev?.funding;
+        const nextFvInfo = tick.fairValueInfo !== undefined ? tick.fairValueInfo : prev?.fairValueInfo;
         if (
           prev &&
           prev.lastPrice === nextLastPrice &&
           sameTable(prev.table, nextTable) &&
           sameLegs(prev.legs, nextLegs) &&
-          sameFunding(prev.funding, nextFunding)
+          sameFunding(prev.funding, nextFunding) &&
+          sameFairValueInfo(prev.fairValueInfo, nextFvInfo)
         ) {
           return prev;
         }
@@ -2311,6 +2398,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
           table: nextTable,
           legs: nextLegs,
           funding: nextFunding,
+          fairValueInfo: nextFvInfo,
         };
       });
     });
@@ -2366,6 +2454,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   const tbl = !isSingle ? (liveOverlay?.table ?? snapshot?.table ?? null) : null;
   const legs = !isSingle ? (liveOverlay?.legs ?? snapshot?.legs ?? null) : null;
   const effectiveFunding = liveOverlay?.funding ?? snapshot?.funding;
+  const effectiveFvInfo = liveOverlay?.fairValueInfo !== undefined ? liveOverlay.fairValueInfo : (snapshot?.fairValueInfo ?? null);
   const lotValue1 = legs?.lotValue1;
   const lotValue2 = legs?.lotValue2;
   const minPos = useMemo(
@@ -2563,7 +2652,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
             <div className="ind-menu-wrap" ref={indMenuRef}>
               <button
                 type="button"
-                className={`pane-icon-btn ind-trigger-btn ${mtfEnabled ? 'active' : ''}`}
+                className={`pane-icon-btn ind-trigger-btn ${mtfEnabled || fvEnabled ? 'active' : ''}`}
                 onClick={() => {
                   setIndMenuOpen((v) => !v);
                   setTfMenuOpen(false);
@@ -2579,7 +2668,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
                 <div className="indicators-dropdown" role="menu">
                   <div className="indicators-dropdown-title">Индикаторы</div>
                   {INDICATOR_CATALOG.filter((item) => !item.spreadOnly || !isSingle).map((item) => {
-                    const active = item.id === 'mtf' ? mtfEnabled : false;
+                    const active = item.id === 'mtf' ? mtfEnabled : item.id === 'fair_value' ? fvEnabled : false;
                     return (
                       <button
                         key={item.id}
@@ -2588,6 +2677,8 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
                         onClick={() => {
                           if (item.id === 'mtf') {
                             onToggleMtf(pane.id, !mtfEnabled);
+                          } else if (item.id === 'fair_value') {
+                            onToggleFv(pane.id, !fvEnabled);
                           }
                           setIndMenuOpen(false);
                         }}
@@ -3019,9 +3110,9 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
             </div>
             )}
 
-            {mtfEnabled && (
+            {(mtfEnabled || fvEnabled) && (
               <div className="chart-indicators-legend">
-                {indicatorsExpanded && (
+                {indicatorsExpanded && mtfEnabled && (
                   <div className={`indicator-legend-row${showMtfVisuals ? '' : ' is-hidden'}`}>
                     <span className="indicator-legend-name">
                       <strong>MTF BB</strong>
@@ -3070,6 +3161,67 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
                         }}
                         title="Удалить индикатор"
                         aria-label="Удалить индикатор MTF"
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  </div>
+                )}
+                {indicatorsExpanded && fvEnabled && (
+                  <div className={`indicator-legend-row${showFvVisuals ? '' : ' is-hidden'}`}>
+                    <span className="indicator-legend-name">
+                      <strong style={{ color: cfg.fv_color || '#eab308' }}>Fair Value</strong>
+                      <span className="indicator-legend-params">
+                        {effectiveFvInfo?.hasExpiry ? (
+                          <>
+                            {effectiveFvInfo.fairPrice !== null ? effectiveFvInfo.fairPrice.toFixed(3) : '—'}
+                            {effectiveFvInfo.diffPts !== null && (
+                              <> ({effectiveFvInfo.diffPts >= 0 ? '+' : ''}{effectiveFvInfo.diffPts.toFixed(3)})</>
+                            )}
+                            {effectiveFvInfo.daysToExpiry !== null && ` · ${Math.round(effectiveFvInfo.daysToExpiry)}д`}
+                            {effectiveFvInfo.impliedRatePct !== null && effectiveFvInfo.fairRatePct !== null && (
+                              ` · ${effectiveFvInfo.impliedRatePct.toFixed(1)}% / теор. ${effectiveFvInfo.fairRatePct.toFixed(1)}%`
+                            )}
+                          </>
+                        ) : (
+                          'нет срочного контракта'
+                        )}
+                      </span>
+                    </span>
+                    <span className="indicator-legend-actions">
+                      <button
+                        type="button"
+                        className="indicator-legend-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleFvVisible(pane.id, !(cfg.fv_visible ?? true));
+                        }}
+                        title={showFvVisuals ? 'Скрыть индикатор' : 'Показать индикатор'}
+                        aria-label={showFvVisuals ? 'Скрыть Fair Value' : 'Показать Fair Value'}
+                      >
+                        {showFvVisuals ? <Eye size={12} /> : <EyeOff size={12} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="indicator-legend-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenFvSettings(pane);
+                        }}
+                        title="Настройки Fair Value"
+                        aria-label="Настройки Fair Value"
+                      >
+                        <Settings size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="indicator-legend-btn indicator-legend-close"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleFv(pane.id, false);
+                        }}
+                        title="Удалить индикатор"
+                        aria-label="Удалить Fair Value"
                       >
                         <X size={12} />
                       </button>

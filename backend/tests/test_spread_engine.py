@@ -186,3 +186,67 @@ def test_is_moex_trading_time_boundaries():
     assert is_moex_trading_time(datetime(2026, 12, 4, 23, 49, 59, tzinfo=msk).timestamp()) is True
     assert is_moex_trading_time(datetime(2026, 12, 4, 23, 50, 0, tzinfo=msk).timestamp()) is False
     assert is_moex_trading_time(datetime(2026, 12, 5, 0, 5, 0, tzinfo=msk).timestamp()) is False
+
+
+def test_fair_value_cny_and_stock_dividends():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    msk = ZoneInfo("Europe/Moscow")
+    start_ts = int(datetime(2026, 12, 23, 18, 50, 0, tzinfo=msk).timestamp())
+    b1 = _make_bars([12.62, 12.63], start_ts=start_ts, step_sec=60)
+    b2 = _make_bars([12.28, 12.28], start_ts=start_ts, step_sec=60)
+    cfg = SpreadConfig(
+        mode="spread",
+        instrument1="CNY-3.27",
+        instrument2="CNYRUBF",
+        multiplier=100.0,
+        spread_type="Divide",
+        mtf_enabled=False,
+        fv_enabled=True,
+        fv_rate_mode="auto",
+        fv_show_band=True,
+        fv_band_pct=1.5,
+    )
+    mm = {"RUSFAR": 13.75, "RUSFAR1M": 14.04, "RUSFAR3M": 14.27, "RUSFARCNY": 2.16, "RUSFARUSD": 1.86}
+    snap = compute_spread_snapshot(b1, b2, cfg, expiry1="2027-03-18", expiry2=None, mm_rates=mm)
+    info = snap["fairValueInfo"]
+    assert info is not None and info["hasExpiry"] is True
+    assert info["daysToExpiry"] == 85.0
+    assert info["fairRatePct"] == 12.11
+    assert abs(info["fairPrice"] - round(100.0 * (1.0 + 0.1211 * 85.0 / 365.0), 5)) < 1e-4
+    assert info["impliedRatePct"] is not None
+    fv = snap["fairValue"]
+    assert len(fv["mid"]) == 2
+    assert fv["upper"][-1]["value"] > fv["mid"][-1]["value"] > fv["lower"][-1]["value"]
+
+    # Stock future with dividends reduces fair spread price
+    sb1 = _make_bars([290.0], start_ts=start_ts, step_sec=60)
+    sb2 = _make_bars([280.0], start_ts=start_ts, step_sec=60)
+    cfg_nodiv = SpreadConfig(
+        mode="spread",
+        instrument1="SBRF-3.27",
+        instrument2="SBER",
+        multiplier=100.0,
+        spread_type="Divide",
+        mtf_enabled=False,
+        fv_enabled=True,
+        fv_rate_mode="manual",
+        fv_manual_rate=14.0,
+        fv_dividends=0.0,
+    )
+    cfg_div = SpreadConfig(
+        mode="spread",
+        instrument1="SBRF-3.27",
+        instrument2="SBER",
+        multiplier=100.0,
+        spread_type="Divide",
+        mtf_enabled=False,
+        fv_enabled=True,
+        fv_rate_mode="manual",
+        fv_manual_rate=14.0,
+        fv_dividends=10.0,
+    )
+    s_nodiv = compute_spread_snapshot(sb1, sb2, cfg_nodiv, expiry1="2027-03-18", expiry2=None)
+    s_div = compute_spread_snapshot(sb1, sb2, cfg_div, expiry1="2027-03-18", expiry2=None)
+    assert s_div["fairValueInfo"]["fairPrice"] < s_nodiv["fairValueInfo"]["fairPrice"]
