@@ -301,3 +301,108 @@ def test_fair_value_cny_and_stock_dividends():
     s_nodiv = compute_spread_snapshot(sb1, sb2, cfg_nodiv, expiry1="2027-03-18", expiry2=None)
     s_div = compute_spread_snapshot(sb1, sb2, cfg_div, expiry1="2027-03-18", expiry2=None)
     assert s_div["fairValueInfo"]["fairPrice"] < s_nodiv["fairValueInfo"]["fairPrice"]
+
+
+def test_fair_value_quote_unit_parity_si_usdrubf_and_sbrf_sber():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    msk = ZoneInfo("Europe/Moscow")
+    start_ts = int(datetime(2026, 12, 23, 18, 50, 0, tzinfo=msk).timestamp())
+    mm = {"RUSFAR": 13.75, "RUSFAR1M": 14.04, "RUSFAR3M": 14.27, "RUSFARCNY": 2.16, "RUSFARUSD": 1.86}
+
+    # SI-3.27 (quoted per 1000 USD: lot=1000, vm=1.0) vs USDRUBF (quoted per 1 USD: lot=1000, vm=1000.0)
+    si_bars = _make_bars([83550.0] * 6, start_ts=start_ts, step_sec=60)
+    usd_bars = _make_bars([82.54] * 6, start_ts=start_ts, step_sec=60)
+
+    cfg_m1 = SpreadConfig(
+        mode="spread",
+        instrument1="SI-3.27",
+        instrument2="USDRUBF",
+        multiplier=1.0,
+        spread_type="Divide",
+        mtf_enabled=False,
+        fv_enabled=True,
+        fv_rate_mode="auto",
+    )
+    snap_m1 = compute_spread_snapshot(
+        si_bars,
+        usd_bars,
+        cfg_m1,
+        lot_size1=1000,
+        value_mult1=1.0,
+        market1="futures",
+        lot_size2=1000,
+        value_mult2=1000.0,
+        market2="futures",
+        expiry1="2027-03-18",
+        expiry2=None,
+        mm_rates=mm,
+        is_perp2=True,
+    )
+    info1 = snap_m1["fairValueInfo"]
+    assert info1 is not None and info1["hasExpiry"] is True
+    assert 1010.0 < info1["fairPrice"] < 1015.0
+    assert 4.5 < info1["impliedRatePct"] < 6.0
+
+    # With multiplier=1000, fairPrice scales by 1000x to match market 1,012,236
+    cfg_m1000 = SpreadConfig(
+        mode="spread",
+        instrument1="SI-3.27",
+        instrument2="USDRUBF",
+        multiplier=1000.0,
+        spread_type="Divide",
+        mtf_enabled=False,
+        fv_enabled=True,
+        fv_rate_mode="rusfar",
+    )
+    snap_m1000 = compute_spread_snapshot(
+        si_bars,
+        usd_bars,
+        cfg_m1000,
+        lot_size1=1000,
+        value_mult1=1.0,
+        market1="futures",
+        lot_size2=1000,
+        value_mult2=1000.0,
+        market2="futures",
+        expiry1="2027-03-18",
+        expiry2=None,
+        mm_rates=mm,
+        is_perp2=True,
+    )
+    info1000 = snap_m1000["fairValueInfo"]
+    assert info1000 is not None
+    assert 1_020_000.0 < info1000["fairPrice"] < 1_035_000.0
+    assert 4.5 < info1000["impliedRatePct"] < 6.0
+
+    # SBRF-3.27 (quoted per 100 shares) vs SBER (stock, quoted per 1 share)
+    sbrf_bars = _make_bars([28000.0], start_ts=start_ts, step_sec=60)
+    sber_bars = _make_bars([273.0], start_ts=start_ts, step_sec=60)
+    cfg_sber = SpreadConfig(
+        mode="spread",
+        instrument1="SBRF-3.27",
+        instrument2="SBER",
+        multiplier=1.0,
+        spread_type="Divide",
+        mtf_enabled=False,
+        fv_enabled=True,
+        fv_rate_mode="rusfar",
+    )
+    snap_sber = compute_spread_snapshot(
+        sbrf_bars,
+        sber_bars,
+        cfg_sber,
+        lot_size1=100,
+        value_mult1=1.0,
+        market1="futures",
+        lot_size2=10,
+        value_mult2=10.0,
+        market2="stock",
+        expiry1="2027-03-18",
+        expiry2=None,
+        mm_rates=mm,
+    )
+    info_sber = snap_sber["fairValueInfo"]
+    assert info_sber is not None
+    assert 102.0 < info_sber["fairPrice"] < 104.5

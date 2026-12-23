@@ -409,6 +409,15 @@ def _parse_expiry_ts(expiry_date: str | None) -> int | None:
         return None
 
 
+def _quote_units(market_type: str, lot_size: int, value_mult: float) -> float:
+    """Return how many units of the underlying asset 1 quoted price point represents."""
+    if market_type == "stock":
+        return 1.0
+    if value_mult > 0:
+        return float(lot_size) / float(value_mult)
+    return 1.0
+
+
 def _calc_implied_rate_pct(
     spread_px: float,
     p1: float,
@@ -418,6 +427,7 @@ def _calc_implied_rate_pct(
     exp2_ts: int | None,
     spread_type: str,
     mult: float,
+    parity_ratio: float = 1.0,
 ) -> float | None:
     dt1 = max(0.0, (exp1_ts - t_sec) / 86400.0) if exp1_ts is not None else 0.0
     dt2 = max(0.0, (exp2_ts - t_sec) / 86400.0) if exp2_ts is not None else 0.0
@@ -425,7 +435,9 @@ def _calc_implied_rate_pct(
     if abs(net_days) < 1.0 or mult == 0:
         return None
     if spread_type == "Divide":
-        ratio_mkt = spread_px / mult
+        if parity_ratio == 0:
+            return None
+        ratio_mkt = (spread_px / mult) / parity_ratio
         if exp1_ts is not None and exp2_ts is None:
             return ((ratio_mkt - 1.0) * (365.0 / dt1)) * 100.0
         if exp2_ts is not None and exp1_ts is None:
@@ -796,6 +808,9 @@ def compute_spread_snapshot(
             primary_exp_date = expiry1 if (exp1_ts is not None and (exp2_ts is None or t1_last >= t2_last)) else expiry2
 
             mult = float(cfg.multiplier)
+            q1 = _quote_units(market1, ls1, vm1)
+            q2 = _quote_units(market2, ls2, vm2)
+            parity_ratio = (q1 / q2) if q2 > 0 else 1.0
 
             # Compute historical median implied rate for auto/implied_hist calibration
             hist_implied_median: float | None = None
@@ -809,7 +824,9 @@ def compute_spread_snapshot(
                     s_px = (b1_s.close / (b2_s.close if b2_s.close != 0 else 1e-9)) * mult
                 else:
                     s_px = (b1_s.close - b2_s.close) * mult
-                ir = _calc_implied_rate_pct(s_px, b1_s.close, b2_s.close, ts_s, exp1_ts, exp2_ts, cfg.spread_type, mult)
+                ir = _calc_implied_rate_pct(
+                    s_px, b1_s.close, b2_s.close, ts_s, exp1_ts, exp2_ts, cfg.spread_type, mult, parity_ratio=parity_ratio
+                )
                 if ir is not None and math.isfinite(ir) and abs(ir) <= 100.0:
                     implied_samples.append(ir)
             if len(implied_samples) >= 5:
@@ -875,17 +892,19 @@ def compute_spread_snapshot(
                 dt2 = max(0.0, (exp2_ts - t_sec) / 86400.0) if exp2_ts is not None else 0.0
                 if cfg.spread_type == "Divide":
                     if exp1_ts is not None and exp2_ts is None:
-                        spot_adj = (px2 - div / max(1e-9, 1.0 + r * dt1 / 365.0)) if div > 0 else px2
+                        div_scaled = div * q2
+                        spot_adj = (px2 - div_scaled / max(1e-9, 1.0 + r * dt1 / 365.0)) if div_scaled > 0 else px2
                         ratio = (1.0 + r * dt1 / 365.0) * (spot_adj / px2 if px2 != 0 else 1.0)
                     elif exp2_ts is not None and exp1_ts is None:
-                        spot_adj = (px1 - div / max(1e-9, 1.0 + r * dt2 / 365.0)) if div > 0 else px1
+                        div_scaled = div * q1
+                        spot_adj = (px1 - div_scaled / max(1e-9, 1.0 + r * dt2 / 365.0)) if div_scaled > 0 else px1
                         denom = (1.0 + r * dt2 / 365.0) * (spot_adj / px1 if px1 != 0 else 1.0)
                         ratio = 1.0 / denom if denom != 0 else 1.0
                     else:
                         f1 = 1.0 + r * dt1 / 365.0
                         f2 = 1.0 + r * dt2 / 365.0
                         ratio = (f1 / f2) if f2 != 0 else 1.0
-                    return round(ratio * mult, 5)
+                    return round(ratio * parity_ratio * mult, 5)
                 else:
                     if exp1_ts is not None and exp2_ts is None:
                         diff = px2 * r * (dt1 / 365.0) - div
@@ -919,18 +938,10 @@ def compute_spread_snapshot(
 
             implied_pct: float | None = None
             if last_price_val is not None and abs(net_days_last) >= 0.5:
-                if cfg.spread_type == "Divide" and mult != 0:
-                    ratio_mkt = last_price_val / mult
-                    if exp1_ts is not None and exp2_ts is None:
-                        implied_pct = round(((ratio_mkt - 1.0) * (365.0 / t1_last)) * 100.0, 2)
-                    elif exp2_ts is not None and exp1_ts is None:
-                        implied_pct = round((((1.0 / ratio_mkt) - 1.0) * (365.0 / t2_last)) * 100.0, 2) if ratio_mkt != 0 else None
-                    else:
-                        implied_pct = round(((ratio_mkt - 1.0) * (365.0 / net_days_last)) * 100.0, 2)
-                else:
-                    ref_spot = p2 if (exp1_ts is not None and exp2_ts is None) else p1
-                    if ref_spot != 0 and mult != 0:
-                        implied_pct = round((((last_price_val / mult) / ref_spot) * (365.0 / net_days_last)) * 100.0, 2)
+                ir_last = _calc_implied_rate_pct(
+                    last_price_val, p1, p2, latest_ts, exp1_ts, exp2_ts, cfg.spread_type, mult, parity_ratio=parity_ratio
+                )
+                implied_pct = round(ir_last, 2) if (ir_last is not None and math.isfinite(ir_last)) else None
 
             fair_value_info = {
                 "hasExpiry": True,
