@@ -96,6 +96,7 @@ interface Props {
   onToggleMtfVisible: (paneId: string, visible: boolean) => void;
   onToggleBidAsk: (paneId: string, showBidAsk: boolean) => void;
   onToggleFundingAlert: (paneId: string, enabled: boolean) => void;
+  onToggleFundingCbrfAlert: (paneId: string, enabled: boolean) => void;
   onLoadMoreHistory: (paneId: string, beforeTs: number) => Promise<boolean>;
   onCreateAlert: (paneId: string, price: number, style?: AlertStyle, triggerSource?: AlertTriggerSource) => void;
   onUpdateAlert: (
@@ -351,6 +352,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
   onToggleMtfVisible,
   onToggleBidAsk,
   onToggleFundingAlert,
+  onToggleFundingCbrfAlert,
   onLoadMoreHistory,
   onCreateAlert,
   onUpdateAlert,
@@ -2844,8 +2846,13 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
                     }
                     break;
                   case 'intraday_waiting':
-                    phaseTag = f.hasSpotForecast ? 'Вчера 18:50' : 'Факт 18:50';
-                    phaseSub = f.hasSpotForecast ? '· ждём прогноз 10:00' : '· без онлайн-спота';
+                    if (f.forecastSource === 'cbrf_waiting') {
+                      phaseTag = 'Вчера 18:50';
+                      phaseSub = '· ждём курс ЦБ (~17:00)';
+                    } else {
+                      phaseTag = f.hasSpotForecast ? 'Вчера 18:50' : 'Факт 18:50';
+                      phaseSub = f.hasSpotForecast ? '· ждём прогноз 10:00' : '· без онлайн-спота';
+                    }
                     break;
                   case 'settled_today':
                     phaseTag = 'Факт сегодня 18:50';
@@ -2881,6 +2888,8 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
                   } else {
                     cardForecastText = `${formatSignedRubExact(f.forecastRubPerLot)}/лот (${f.forecastMinutes} из 520 мин)`;
                   }
+                } else if (f.statusPhase === 'intraday_waiting' && f.forecastSource === 'cbrf_waiting') {
+                  cardForecastText = `ждём курс ЦБ РФ (~17:00 мск)${f.forecastVwap ? ` · VWAP ${f.forecastVwap}` : ''}`;
                 } else if (f.statusPhase === 'settled_today') {
                   cardForecastText = 'клиринг завершён, новый с 10:00 завтра';
                 } else if (f.statusPhase === 'settled_today_fri' || f.statusPhase === 'weekend') {
@@ -2939,6 +2948,24 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
                       >
                         <Bell size={12} />
                       </button>
+                      {(f.symbol.toUpperCase() === 'USDRUBF' || f.symbol.toUpperCase() === 'EURRUBF') && (
+                        <button
+                          type="button"
+                          className={`funding-bell-btn funding-cbrf-bell-btn ${cfg.funding_cbrf_alerts_enabled ? 'active' : ''}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleFundingCbrfAlert(pane.id, !cfg.funding_cbrf_alerts_enabled);
+                          }}
+                          title={
+                            cfg.funding_cbrf_alerts_enabled
+                              ? 'Алерт прогноза по курсу ЦБ ВКЛ — пришлёт в Telegram после публикации ЦБ (~17:00 мск)'
+                              : 'Включить алерт в Telegram с прогнозом после публикации курса ЦБ (~17:00 мск)'
+                          }
+                        >
+                          <Bell size={11} />
+                          <span>ЦБ</span>
+                        </button>
+                      )}
                     </div>
 
                     {isCardOpen && (

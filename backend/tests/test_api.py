@@ -1112,7 +1112,7 @@ def test_usdrubf_eurrubf_two_stage_funding_formula():
     items = mon.build_pane_funding(cfg, 83.05, 90.07)
     assert len(items) == 2
     assert all(it["hasSpotForecast"] is True for it in items)
-    assert all(it["forecastSource"] == "otc_est" for it in items)
+    assert all(it["forecastSource"] == "cbrf_exact" for it in items)
     assert all(it["forecastRubPerLot"] is not None for it in items)
 
 
@@ -1170,3 +1170,34 @@ def test_workspace_tabs_crud_and_active_pane_filtering(tmp_path: Path):
 
         r_del1 = client.delete(f"/api/tabs/{tab1_id}")
         assert r_del1.status_code == 400
+
+
+def test_funding_cbrf_forecast_alert_dedup(tmp_path: Path):
+    settings = Settings(
+        data_provider="mock",
+        dev_auth_bypass=True,
+        allowed_telegram_ids="",
+        telegram_bot_token="",
+        simulate_live_ticks=False,
+        db_path=str(tmp_path / "cbrf_alert.db"),
+        session_secret="test-secret-cbrf",
+    )
+    provider = MoexIssProvider(simulate_live=False, force_mock=True)
+    app = create_app(settings_override=settings, provider_override=provider)
+    with TestClient(app) as client:
+        assert client.post("/api/auth/dev", json={"username": "alex", "telegram_id": 555999}).status_code == 200
+        r_p = client.post("/api/panes", json={"mode": "single", "instrument1": "USDRUBF"})
+        assert r_p.status_code == 200
+        pane = r_p.json()["pane"]
+        assert pane["config"]["funding_cbrf_alerts_enabled"] is False
+
+        r_up = client.put(f"/api/panes/{pane['id']}", json={"funding_cbrf_alerts_enabled": True})
+        assert r_up.status_code == 200
+        assert r_up.json()["pane"]["config"]["funding_cbrf_alerts_enabled"] is True
+
+        # Hub tracks and cleans up CBRF alert dedup map on pane removal
+        hub = app.state.hub
+        hub._sent_funding_cbrf_alerts[(pane["id"], "USDRUBF")] = "2026-12-23"
+        assert (pane["id"], "USDRUBF") in hub._sent_funding_cbrf_alerts
+        assert client.delete(f"/api/panes/{pane['id']}").status_code == 200
+        assert (pane["id"], "USDRUBF") not in hub._sent_funding_cbrf_alerts

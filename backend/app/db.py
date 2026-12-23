@@ -78,6 +78,7 @@ def default_pane_config(
         "mtf_alert_lvl3": True,
         "show_bid_ask": True,
         "funding_alerts_enabled": False,
+        "funding_cbrf_alerts_enabled": False,
     }
 
 

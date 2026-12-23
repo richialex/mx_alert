@@ -1152,6 +1152,13 @@ body,
   background: rgba(245, 158, 11, 0.14);
 }
 
+.funding-cbrf-bell-btn {
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 6px;
+}
+
 .funding-pill {
   border: 1px solid var(--table-border);
   background: var(--table-bg);

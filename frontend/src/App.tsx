@@ -835,6 +835,19 @@ export function App() {
     );
   }, [pushToast]);
 
+  const handleToggleFundingCbrfAlert = useCallback(async (paneId: string, enabled: boolean) => {
+    const res = await api.updatePaneConfig(paneId, { funding_cbrf_alerts_enabled: enabled });
+    setPanes((prev) => prev.map((p) => (p.id === paneId ? res.pane : p)));
+    setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
+    pushToast(
+      'Прогноз фандинга (ЦБ)',
+      enabled
+        ? 'Уведомление в Telegram придёт после публикации курса ЦБ РФ (~17:00 мск)'
+        : 'Уведомления о прогнозе по курсу ЦБ выключены',
+      'info',
+    );
+  }, [pushToast]);
+
   const handleLoadMoreHistory = useCallback(async (paneId: string, beforeTs: number): Promise<boolean> => {
     const res = await api.loadMoreHistory(paneId, beforeTs);
     setSnapshots((prev) => ({ ...prev, [paneId]: res.snapshot }));
@@ -1240,6 +1253,7 @@ export function App() {
                 onToggleMtfVisible={handleToggleMtfVisible}
                 onToggleBidAsk={handleToggleBidAsk}
                 onToggleFundingAlert={handleToggleFundingAlert}
+                onToggleFundingCbrfAlert={handleToggleFundingCbrfAlert}
                 onLoadMoreHistory={handleLoadMoreHistory}
                 onCreateAlert={handleCreateAlert}
                 onUpdateAlert={handleUpdateAlert}

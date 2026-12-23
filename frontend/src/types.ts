@@ -104,6 +104,7 @@ export interface SpreadConfig {
   mtf_alert_lvl3?: boolean;
   show_bid_ask?: boolean;
   funding_alerts_enabled?: boolean;
+  funding_cbrf_alerts_enabled?: boolean;
 }
 
 export interface TabInfo {
@@ -263,7 +264,7 @@ export interface FundingItem {
   primaryPct: number;
   forecastRubPerLot: number | null;
   forecastMinutes: number;
-  forecastSource?: 'spot' | 'cbrf_exact' | 'otc_est' | '';
+  forecastSource?: 'spot' | 'cbrf_exact' | 'cbrf_waiting' | 'otc_est' | '';
   forecastRefRate?: number | null;
   forecastVwap?: number | null;
   settledRubPerLot: number | null;

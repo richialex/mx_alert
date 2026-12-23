@@ -81,6 +81,7 @@ class SpreadConfig:
     mtf_alert_lvl3: bool = True
     show_bid_ask: bool = True
     funding_alerts_enabled: bool = False
+    funding_cbrf_alerts_enabled: bool = False
 
     def is_mtf_level_enabled(self, level: int) -> bool:
         if not self.mtf_enabled or not self.mtf_alerts_enabled:

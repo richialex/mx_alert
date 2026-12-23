@@ -15,37 +15,61 @@ from .lot_sizes import InstrumentMeta, InstrumentRegistry
 logger = logging.getLogger(__name__)
 MSK = ZoneInfo("Europe/Moscow")
 
-# MOEX ISS spot candle endpoint + (K1 dead-zone %, K2 daily cap %) for intraday funding forecast
-_FORECAST_SPECS: dict[str, tuple[str, float, float]] = {
+# MOEX ISS spot/index candle endpoint + (K1 dead-zone %, K2 daily cap %, use_value_multiplier)
+_FORECAST_SPECS: dict[str, tuple[str, float, float, bool]] = {
     "CNYRUBF": (
         "http://iss.moex.com/iss/engines/currency/markets/selt/boards/CETS/securities/CNYRUB_TOM/candles.json",
         0.0,
         0.0035,
+        False,
     ),
     "GLDRUBF": (
         "http://iss.moex.com/iss/engines/currency/markets/selt/boards/CETS/securities/GLDRUB_TOM/candles.json",
         0.0,
         0.0015,
+        False,
     ),
     "SLVRUBF": (
         "http://iss.moex.com/iss/engines/currency/markets/selt/boards/CETS/securities/SLVRUB_TOM/candles.json",
         0.0,
         0.0015,
+        False,
     ),
     "IMOEXF": (
         "http://iss.moex.com/iss/engines/stock/markets/index/boards/SNDX/securities/IMOEX/candles.json",
         0.0,
         0.0015,
+        False,
     ),
     "SBERF": (
         "http://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/SBER/candles.json",
         0.0001,
         0.0015,
+        False,
     ),
     "GAZPF": (
         "http://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/GAZP/candles.json",
         0.00015,
         0.0015,
+        False,
+    ),
+    "RGBIF": (
+        "http://iss.moex.com/iss/engines/stock/markets/index/boards/SNDX/securities/RGBI/candles.json",
+        0.0005,
+        0.0015,
+        False,
+    ),
+    "BTCUSDF": (
+        "http://iss.moex.com/iss/engines/stock/markets/index/boards/RTSI/securities/MOEXBTC/candles.json",
+        0.0001,
+        0.0015,
+        True,
+    ),
+    "ETHUSDF": (
+        "http://iss.moex.com/iss/engines/stock/markets/index/boards/RTSI/securities/MOEXETH/candles.json",
+        0.0001,
+        0.0015,
+        True,
     ),
 }
 
@@ -67,7 +91,7 @@ _OFFLINE_SEED_FUNDING: dict[str, dict[str, Any]] = {
         "settled": 0.00723,
         "forecast": -0.055,
         "minutes": 280,
-        "forecast_source": "otc_est",
+        "forecast_source": "cbrf_exact",
         "last_price": 83.05,
         "hist": [0.0068, 0.0071, 0.0075, 0.0069, 0.0072, 0.0074, 0.0070, 0.0073, 0.0071, 0.00723],
     },
@@ -75,7 +99,7 @@ _OFFLINE_SEED_FUNDING: dict[str, dict[str, Any]] = {
         "settled": -0.1349,
         "forecast": -0.112,
         "minutes": 280,
-        "forecast_source": "otc_est",
+        "forecast_source": "cbrf_exact",
         "last_price": 90.07,
         "hist": [-0.08, -0.09, -0.05, -0.04, -0.07, -0.10, -0.11, -0.09, -0.12, -0.1349],
     },
@@ -134,6 +158,7 @@ class _SymbolFundingState:
     intraday_day: str = ""
     fut_1m: dict[str, float] = field(default_factory=dict)
     fut_1m_vol: dict[str, float] = field(default_factory=dict)
+    fut_1m_val: dict[str, float] = field(default_factory=dict)
     spot_1m: dict[str, float] = field(default_factory=dict)
     forecast_swaprate: float | None = None
     forecast_minutes: int = 0
@@ -383,11 +408,12 @@ class FundingMonitor:
             and now_mono >= state.intraday_backoff_until
             and (now_mono - state.intraday_fetched_at >= self.INTRADAY_TTL)
         ):
-            spot_url, k1, k2 = spec
+            spot_url, k1, k2, use_value_multiplier = spec
             if state.intraday_day != today_msk:
                 state.intraday_day = today_msk
                 state.fut_1m.clear()
                 state.fut_1m_vol.clear()
+                state.fut_1m_val.clear()
                 state.spot_1m.clear()
                 state.forecast_swaprate = None
                 state.forecast_minutes = 0
@@ -411,6 +437,10 @@ class FundingMonitor:
                     avg_d = sum(diffs) / len(diffs)
                     ref_px = state.prev_settle or state.last_price or 0.0
                     new_fc = apply_moex_swap_caps(avg_d, ref_px, k1, k2)
+                    if use_value_multiplier:
+                        val_mult = self._registry.resolve(secid_up).value_multiplier
+                        if val_mult > 0:
+                            new_fc *= val_mult
                     if (
                         state.forecast_swaprate != new_fc
                         or state.forecast_minutes != len(diffs)
@@ -436,6 +466,7 @@ class FundingMonitor:
                 state.intraday_day = today_msk
                 state.fut_1m.clear()
                 state.fut_1m_vol.clear()
+                state.fut_1m_val.clear()
                 state.spot_1m.clear()
                 state.forecast_swaprate = None
                 state.forecast_minutes = 0
@@ -443,9 +474,15 @@ class FundingMonitor:
                 state.forecast_ref_rate = None
                 state.forecast_vwap = None
             try:
-                if hhmm <= "15:35" or not state.fut_1m:
+                if hhmm <= "15:40" or not state.fut_1m:
                     fut_url = f"http://iss.moex.com/iss/engines/futures/markets/forts/boards/RFUD/securities/{secid_exact}/candles.json"
-                    await self._fetch_1m_incremental(fut_url, state.fut_1m, today_msk, vol_target=state.fut_1m_vol)
+                    await self._fetch_1m_incremental(
+                        fut_url,
+                        state.fut_1m,
+                        today_msk,
+                        vol_target=state.fut_1m_vol,
+                        val_target=state.fut_1m_val,
+                    )
 
                 window_ts = [
                     ts
@@ -455,72 +492,71 @@ class FundingMonitor:
                 if window_ts:
                     tot_vol = sum(state.fut_1m_vol.get(ts, 0.0) for ts in window_ts)
                     if tot_vol > 0:
-                        vwap = sum(state.fut_1m[ts] * state.fut_1m_vol.get(ts, 0.0) for ts in window_ts) / tot_vol
+                        close_vwap = sum(state.fut_1m[ts] * state.fut_1m_vol.get(ts, 0.0) for ts in window_ts) / tot_vol
+                        tot_val = sum(state.fut_1m_val.get(ts, 0.0) for ts in window_ts)
+                        lot_sz = max(1, self._registry.resolve(secid_up).lot_size)
+                        if tot_val > 0 and close_vwap > 0:
+                            val_vwap = tot_val / (tot_vol * lot_sz)
+                            if abs(val_vwap - close_vwap) / close_vwap <= 0.05:
+                                vwap = val_vwap
+                            else:
+                                vwap = close_vwap
+                        else:
+                            vwap = close_vwap
                     else:
                         vwap = sum(state.fut_1m[ts] for ts in window_ts) / len(window_ts)
 
+                    mins = len(window_ts)
+                    vwap_round = round(vwap, 4)
+
                     rates = await self._fetch_cbrf_and_otc_rates()
                     p_ref: float | None = None
-                    src = ""
                     if ccy_code == "USD":
                         cbrf_px = rates.get("CBRF_USD_LAST")
                         cbrf_dt = str(rates.get("CBRF_USD_TRADEDATE") or "")
-                        wap_px = rates.get("WAP_USD_PRICE")
-                        wap_dt = str(rates.get("WAP_USD_DATE") or "")
                         if cbrf_px is not None and cbrf_dt > today_msk:
                             p_ref = float(cbrf_px)
-                            src = "cbrf_exact"
-                        elif wap_px is not None and wap_dt == today_msk:
-                            p_ref = float(wap_px)
-                            src = "otc_est"
-                        elif cbrf_px is not None:
-                            p_ref = float(cbrf_px)
-                            src = "otc_est"
                     else:
                         cbrf_eur = rates.get("CBRF_EUR_LAST")
                         cbrf_eur_dt = str(rates.get("CBRF_EUR_TRADEDATE") or "")
-                        cbrf_usd = rates.get("CBRF_USD_LAST")
-                        wap_usd = rates.get("WAP_USD_PRICE")
-                        wap_dt = str(rates.get("WAP_USD_DATE") or "")
                         if cbrf_eur is not None and cbrf_eur_dt > today_msk:
                             p_ref = float(cbrf_eur)
-                            src = "cbrf_exact"
-                        elif (
-                            wap_usd is not None
-                            and wap_dt == today_msk
-                            and cbrf_eur is not None
-                            and cbrf_usd is not None
-                            and float(cbrf_usd) > 0
-                        ):
-                            p_ref = float(wap_usd) * (float(cbrf_eur) / float(cbrf_usd))
-                            src = "otc_est"
-                        elif cbrf_eur is not None:
-                            p_ref = float(cbrf_eur)
-                            src = "otc_est"
 
                     if p_ref is not None and p_ref > 0:
                         d = vwap - p_ref
                         cap_ref = state.prev_settle or p_ref
                         new_fc = apply_moex_swap_caps(d, cap_ref, k1, k2)
-                        mins = len(window_ts)
                         ref_round = round(p_ref, 4)
-                        vwap_round = round(vwap, 4)
                         if (
                             state.forecast_swaprate != new_fc
                             or state.forecast_minutes != mins
-                            or state.forecast_source != src
+                            or state.forecast_source != "cbrf_exact"
                             or state.forecast_ref_rate != ref_round
+                            or state.forecast_vwap != vwap_round
                         ):
                             state.forecast_swaprate = new_fc
                             state.forecast_minutes = mins
-                            state.forecast_source = src
+                            state.forecast_source = "cbrf_exact"
                             state.forecast_ref_rate = ref_round
+                            state.forecast_vwap = vwap_round
+                            changed = True
+                    else:
+                        if (
+                            state.forecast_swaprate is not None
+                            or state.forecast_source != "cbrf_waiting"
+                            or state.forecast_minutes != mins
+                            or state.forecast_vwap != vwap_round
+                        ):
+                            state.forecast_swaprate = None
+                            state.forecast_minutes = mins
+                            state.forecast_source = "cbrf_waiting"
+                            state.forecast_ref_rate = None
                             state.forecast_vwap = vwap_round
                             changed = True
                 state.intraday_fetched_at = time.monotonic()
             except Exception as exc:
                 state.intraday_backoff_until = time.monotonic() + self.ERROR_BACKOFF
-                logger.debug("CBRF/OTC funding forecast failed for %s: %s", secid_exact, exc)
+                logger.debug("CBRF funding forecast failed for %s: %s", secid_exact, exc)
 
         return changed
 
@@ -530,6 +566,7 @@ class FundingMonitor:
         target: dict[str, float],
         today_msk: str,
         vol_target: dict[str, float] | None = None,
+        val_target: dict[str, float] | None = None,
     ) -> None:
         if target:
             last_ts = max(target.keys())
@@ -556,6 +593,7 @@ class FundingMonitor:
             ib = cols.index("begin")
             ic = cols.index("close")
             iv = cols.index("volume") if "volume" in cols else -1
+            ival = cols.index("value") if "value" in cols else -1
             for r in rows:
                 ts_str = str(r[ib] or "")
                 cl = r[ic]
@@ -563,6 +601,8 @@ class FundingMonitor:
                     target[ts_str] = float(cl)
                     if vol_target is not None and iv >= 0 and r[iv] is not None:
                         vol_target[ts_str] = float(r[iv])
+                    if val_target is not None and ival >= 0 and r[ival] is not None:
+                        val_target[ts_str] = float(r[ival])
             if len(rows) < 500:
                 break
             start += len(rows)
