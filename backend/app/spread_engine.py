@@ -409,12 +409,10 @@ def _parse_expiry_ts(expiry_date: str | None) -> int | None:
         return None
 
 
-def _quote_units(market_type: str, lot_size: int, value_mult: float) -> float:
-    """Return how many units of the underlying asset 1 quoted price point represents."""
-    if market_type == "stock":
-        return 1.0
-    if value_mult > 0:
-        return float(lot_size) / float(value_mult)
+def _infer_parity_ratio(p1: float, p2: float) -> float:
+    """Infer quote-unit parity scale (nearest power of 10) directly from leg prices."""
+    if p1 > 0 and p2 > 0:
+        return 10.0 ** round(math.log10(p1 / p2))
     return 1.0
 
 
@@ -810,9 +808,7 @@ def compute_spread_snapshot(
             primary_exp_date = expiry1 if (exp1_ts is not None and (exp2_ts is None or t1_last >= t2_last)) else expiry2
 
             mult = float(cfg.multiplier)
-            q1 = _quote_units(market1, ls1, vm1)
-            q2 = _quote_units(market2, ls2, vm2)
-            parity_ratio = (q1 / q2) if q2 > 0 else 1.0
+            parity_ratio = _infer_parity_ratio(p1, p2)
 
             # Compute historical median implied rate from fixed 30-day window
             # (daily bars preferred so Fair Value never shifts on scroll-back, TF switch, or reload)
@@ -903,12 +899,10 @@ def compute_spread_snapshot(
                 dt2 = max(0.0, (exp2_ts - t_sec) / 86400.0) if exp2_ts is not None else 0.0
                 if cfg.spread_type == "Divide":
                     if exp1_ts is not None and exp2_ts is None:
-                        div_scaled = div * q2
-                        spot_adj = (px2 - div_scaled / max(1e-9, 1.0 + r * dt1 / 365.0)) if div_scaled > 0 else px2
+                        spot_adj = (px2 - div / max(1e-9, 1.0 + r * dt1 / 365.0)) if div > 0 else px2
                         ratio = (1.0 + r * dt1 / 365.0) * (spot_adj / px2 if px2 != 0 else 1.0)
                     elif exp2_ts is not None and exp1_ts is None:
-                        div_scaled = div * q1
-                        spot_adj = (px1 - div_scaled / max(1e-9, 1.0 + r * dt2 / 365.0)) if div_scaled > 0 else px1
+                        spot_adj = (px1 - div / max(1e-9, 1.0 + r * dt2 / 365.0)) if div > 0 else px1
                         denom = (1.0 + r * dt2 / 365.0) * (spot_adj / px1 if px1 != 0 else 1.0)
                         ratio = 1.0 / denom if denom != 0 else 1.0
                     else:

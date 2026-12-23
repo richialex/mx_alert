@@ -407,6 +407,38 @@ def test_fair_value_quote_unit_parity_si_usdrubf_and_sbrf_sber():
     assert info_sber is not None
     assert 102.0 < info_sber["fairPrice"] < 104.5
 
+    # MXI-3.27 (MOEX reports lot=1, vm=10.0) vs IMOEXF (lot=10, vm=10.0), both quoted in index points
+    mxi_bars = _make_bars([2240.0], start_ts=start_ts, step_sec=60)
+    imoex_bars = _make_bars([2185.0], start_ts=start_ts, step_sec=60)
+    cfg_mxi = SpreadConfig(
+        mode="spread",
+        instrument1="MXI-3.27",
+        instrument2="IMOEXF",
+        multiplier=100.0,
+        spread_type="Divide",
+        mtf_enabled=False,
+        fv_enabled=True,
+        fv_rate_mode="rusfar",
+    )
+    snap_mxi = compute_spread_snapshot(
+        mxi_bars,
+        imoex_bars,
+        cfg_mxi,
+        lot_size1=1,
+        value_mult1=10.0,
+        market1="futures",
+        lot_size2=10,
+        value_mult2=10.0,
+        market2="futures",
+        expiry1="2027-03-18",
+        expiry2=None,
+        mm_rates=mm,
+        is_perp2=True,
+    )
+    info_mxi = snap_mxi["fairValueInfo"]
+    assert info_mxi is not None
+    assert 102.0 < info_mxi["fairPrice"] < 104.5
+
 
 def test_fair_value_scroll_invariance_with_daily_bars():
     from datetime import datetime
