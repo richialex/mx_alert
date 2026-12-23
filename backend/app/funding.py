@@ -156,6 +156,10 @@ def resolve_auto_carry_rate(
     s2 = sym2.strip().upper()
     fx_label: str | None = None
     r_fx = 0.0
+    if any(x.startswith(("GOLD", "GD")) for x in (s1, s2)):
+        return 7.5, "Золото (USD carry ~7.50%)"
+    if any(x.startswith(("SILV", "SV")) for x in (s1, s2)):
+        return 9.7, "Серебро (USD carry ~9.70%)"
     if any(x.startswith(("CNY", "CR")) for x in (s1, s2)):
         r_fx = float(r_map.get("RUSFARCNY", _DEFAULT_MM_RATES["RUSFARCNY"]))
         fx_label = f"RUSFARCNY {r_fx:.2f}%"
@@ -196,6 +200,7 @@ class _SymbolFundingState:
 
     hist_rates: list[float] = field(default_factory=list)
     hist_entries: list[tuple[str, float]] = field(default_factory=list)
+    hist_ann_30d_pct: float | None = None
     hist_fetched_at: float = 0.0
     hist_backoff_until: float = 0.0
 
@@ -241,6 +246,13 @@ class FundingMonitor:
 
     def get_money_market_rates(self) -> dict[str, float]:
         return dict(self._mm_rates)
+
+    def get_perpetual_annualized_funding(self, symbol: str) -> float | None:
+        meta = self._registry.resolve(symbol)
+        state = self._states.get(meta.secid.upper())
+        if state is None:
+            return None
+        return state.hist_ann_30d_pct
 
     async def refresh_money_market_rates(self) -> dict[str, float]:
         if not self._enable_network:
@@ -310,13 +322,20 @@ class FundingMonitor:
                 hist_entries.append((d_cursor.strftime("%Y-%m-%d"), val))
                 d_cursor -= timedelta(days=1)
             hist_entries.reverse()
+            last_px = float(seed["last_price"])
+            ann_30d = (
+                round((sum(hist_vals) / len(hist_vals)) / last_px * 247.0 * 100.0, 2)
+                if (hist_vals and last_px > 0)
+                else None
+            )
             return _SymbolFundingState(
                 settled_swaprate=float(seed["settled"]),
                 settled_date=today_msk,
-                last_price=float(seed["last_price"]),
-                prev_settle=float(seed["last_price"]),
+                last_price=last_px,
+                prev_settle=last_px,
                 hist_rates=hist_vals,
                 hist_entries=hist_entries,
+                hist_ann_30d_pct=ann_30d,
                 intraday_day=today_msk,
                 forecast_swaprate=float(seed["forecast"]) if seed["forecast"] is not None else None,
                 forecast_minutes=int(seed["minutes"]),
@@ -467,16 +486,26 @@ class FundingMonitor:
                 if "SWAPRATE" in h_cols:
                     i_sr = h_cols.index("SWAPRATE")
                     i_dt = h_cols.index("TRADEDATE") if "TRADEDATE" in h_cols else -1
+                    i_sp = h_cols.index("SETTLEPRICE") if "SETTLEPRICE" in h_cols else -1
                     entries: list[tuple[str, float]] = []
+                    daily_ratios: list[float] = []
+                    fallback_px = state.prev_settle or state.last_price or 0.0
                     for r in h_rows:
                         if r[i_sr] is None:
                             continue
+                        rate_val = float(r[i_sr])
                         d_str = str(r[i_dt]) if (i_dt >= 0 and r[i_dt]) else ""
-                        entries.append((d_str, float(r[i_sr])))
+                        entries.append((d_str, rate_val))
+                        sp_val = float(r[i_sp]) if (i_sp >= 0 and r[i_sp] is not None) else fallback_px
+                        if sp_val > 0:
+                            daily_ratios.append(rate_val / sp_val)
                     last10 = [rate for _, rate in entries[-10:]]
-                    if entries != state.hist_entries or last10 != state.hist_rates:
+                    r30 = daily_ratios[-30:]
+                    new_ann_30d = round((sum(r30) / len(r30)) * 247.0 * 100.0, 2) if r30 else None
+                    if entries != state.hist_entries or last10 != state.hist_rates or new_ann_30d != state.hist_ann_30d_pct:
                         state.hist_entries = entries
                         state.hist_rates = last10
+                        state.hist_ann_30d_pct = new_ann_30d
                         changed = True
                 state.hist_fetched_at = time.monotonic()
             except Exception as exc:

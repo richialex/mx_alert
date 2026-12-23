@@ -196,19 +196,21 @@ def test_fair_value_cny_and_stock_dividends():
     start_ts = int(datetime(2026, 12, 23, 18, 50, 0, tzinfo=msk).timestamp())
     b1 = _make_bars([12.62, 12.63], start_ts=start_ts, step_sec=60)
     b2 = _make_bars([12.28, 12.28], start_ts=start_ts, step_sec=60)
+    mm = {"RUSFAR": 13.75, "RUSFAR1M": 14.04, "RUSFAR3M": 14.27, "RUSFARCNY": 2.16, "RUSFARUSD": 1.86}
+
+    # 1. Explicit RUSFAR mode for spot-based carry (CNY-3.27 / CNYRUB_TOM)
     cfg = SpreadConfig(
         mode="spread",
         instrument1="CNY-3.27",
-        instrument2="CNYRUBF",
+        instrument2="CNYRUB_TOM",
         multiplier=100.0,
         spread_type="Divide",
         mtf_enabled=False,
         fv_enabled=True,
-        fv_rate_mode="auto",
+        fv_rate_mode="rusfar",
         fv_show_band=True,
         fv_band_pct=1.5,
     )
-    mm = {"RUSFAR": 13.75, "RUSFAR1M": 14.04, "RUSFAR3M": 14.27, "RUSFARCNY": 2.16, "RUSFARUSD": 1.86}
     snap = compute_spread_snapshot(b1, b2, cfg, expiry1="2027-03-18", expiry2=None, mm_rates=mm)
     info = snap["fairValueInfo"]
     assert info is not None and info["hasExpiry"] is True
@@ -220,7 +222,56 @@ def test_fair_value_cny_and_stock_dividends():
     assert len(fv["mid"]) == 2
     assert fv["upper"][-1]["value"] > fv["mid"][-1]["value"] > fv["lower"][-1]["value"]
 
-    # Stock future with dividends reduces fair spread price
+    # 2. Smart auto mode for futures vs perpetual calibrates to historical median implied rate
+    p1_hist = [12.505, 12.508, 12.506, 12.507, 12.508, 12.509]
+    p2_hist = [12.280, 12.280, 12.280, 12.280, 12.280, 12.280]
+    cfg_auto_perp = SpreadConfig(
+        mode="spread",
+        instrument1="CNY-3.27",
+        instrument2="CNYRUBF",
+        multiplier=1000.0,
+        spread_type="Divide",
+        mtf_enabled=False,
+        fv_enabled=True,
+        fv_rate_mode="auto",
+    )
+    snap_auto = compute_spread_snapshot(
+        _make_bars(p1_hist, start_ts=start_ts, step_sec=60),
+        _make_bars(p2_hist, start_ts=start_ts, step_sec=60),
+        cfg_auto_perp,
+        expiry1="2027-03-18",
+        expiry2=None,
+        mm_rates=mm,
+        is_perp2=True,
+    )
+    auto_info = snap_auto["fairValueInfo"]
+    assert auto_info is not None
+    assert "история" in auto_info["rateSource"]
+    assert 7.0 < auto_info["fairRatePct"] < 9.0
+
+    # 3. Funding 30d mode uses perpetual annualized SWAPRATE
+    cfg_fund = SpreadConfig(
+        mode="spread",
+        instrument1="CNY-3.27",
+        instrument2="CNYRUBF",
+        multiplier=1000.0,
+        spread_type="Divide",
+        mtf_enabled=False,
+        fv_enabled=True,
+        fv_rate_mode="funding",
+    )
+    snap_fund = compute_spread_snapshot(
+        b1, b2, cfg_fund, expiry1="2027-03-18", expiry2=None, mm_rates=mm, is_perp2=True, perp_funding_ann_pct=10.87
+    )
+    assert snap_fund["fairValueInfo"]["fairRatePct"] == 10.87
+
+    # 4. Gold and Silver USD carry defaults in rusfar mode
+    cfg_gold = SpreadConfig(mode="spread", instrument1="GOLD-6.27", instrument2="GOLD-3.27", mtf_enabled=False, fv_enabled=True, fv_rate_mode="rusfar")
+    cfg_silv = SpreadConfig(mode="spread", instrument1="SILV-6.27", instrument2="SILV-3.27", mtf_enabled=False, fv_enabled=True, fv_rate_mode="rusfar")
+    assert compute_spread_snapshot(b1, b2, cfg_gold, expiry1="2027-06-18", expiry2="2027-03-19")["fairValueInfo"]["fairRatePct"] == 7.5
+    assert compute_spread_snapshot(b1, b2, cfg_silv, expiry1="2027-06-18", expiry2="2027-03-19")["fairValueInfo"]["fairRatePct"] == 9.7
+
+    # 5. Stock future with dividends reduces fair spread price
     sb1 = _make_bars([290.0], start_ts=start_ts, step_sec=60)
     sb2 = _make_bars([280.0], start_ts=start_ts, step_sec=60)
     cfg_nodiv = SpreadConfig(

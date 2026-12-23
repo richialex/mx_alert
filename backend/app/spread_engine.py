@@ -85,7 +85,7 @@ class SpreadConfig:
 
     fv_enabled: bool = False
     fv_visible: bool = True
-    fv_rate_mode: Literal["auto", "manual"] = "auto"
+    fv_rate_mode: Literal["auto", "implied_hist", "funding", "rusfar", "manual"] = "auto"
     fv_manual_rate: float = 14.0
     fv_rate_adj: float = 0.0
     fv_dividends: float = 0.0
@@ -131,7 +131,7 @@ class SpreadConfig:
             cfg.spread_type = "Divide"
         if cfg.mode not in ("single", "spread"):
             cfg.mode = "spread"
-        if cfg.fv_rate_mode not in ("auto", "manual"):
+        if cfg.fv_rate_mode not in ("auto", "implied_hist", "funding", "rusfar", "manual"):
             cfg.fv_rate_mode = "auto"
         cfg.fv_manual_rate = float(cfg.fv_manual_rate)
         cfg.fv_rate_adj = float(cfg.fv_rate_adj)
@@ -409,6 +409,36 @@ def _parse_expiry_ts(expiry_date: str | None) -> int | None:
         return None
 
 
+def _calc_implied_rate_pct(
+    spread_px: float,
+    p1: float,
+    p2: float,
+    t_sec: int,
+    exp1_ts: int | None,
+    exp2_ts: int | None,
+    spread_type: str,
+    mult: float,
+) -> float | None:
+    dt1 = max(0.0, (exp1_ts - t_sec) / 86400.0) if exp1_ts is not None else 0.0
+    dt2 = max(0.0, (exp2_ts - t_sec) / 86400.0) if exp2_ts is not None else 0.0
+    net_days = dt1 - dt2
+    if abs(net_days) < 1.0 or mult == 0:
+        return None
+    if spread_type == "Divide":
+        ratio_mkt = spread_px / mult
+        if exp1_ts is not None and exp2_ts is None:
+            return ((ratio_mkt - 1.0) * (365.0 / dt1)) * 100.0
+        if exp2_ts is not None and exp1_ts is None:
+            if ratio_mkt == 0:
+                return None
+            return (((1.0 / ratio_mkt) - 1.0) * (365.0 / dt2)) * 100.0
+        return ((ratio_mkt - 1.0) * (365.0 / net_days)) * 100.0
+    ref_spot = p2 if (exp1_ts is not None and exp2_ts is None) else p1
+    if ref_spot == 0:
+        return None
+    return (((spread_px / mult) / ref_spot) * (365.0 / net_days)) * 100.0
+
+
 def compute_spread_snapshot(
     bars1: list[Bar],
     bars2: list[Bar],
@@ -426,6 +456,9 @@ def compute_spread_snapshot(
     expiry1: str | None = None,
     expiry2: str | None = None,
     mm_rates: dict[str, float] | None = None,
+    is_perp1: bool = False,
+    is_perp2: bool = False,
+    perp_funding_ann_pct: float | None = None,
 ) -> dict[str, Any]:
     """Exact 1-to-1 Python port of spread_mtf.md."""
     use_bid_ask = bool(cfg.show_bid_ask)
@@ -762,21 +795,79 @@ def compute_spread_snapshot(
             net_days_last = t1_last - t2_last
             primary_exp_date = expiry1 if (exp1_ts is not None and (exp2_ts is None or t1_last >= t2_last)) else expiry2
 
+            mult = float(cfg.multiplier)
+
+            # Compute historical median implied rate for auto/implied_hist calibration
+            hist_implied_median: float | None = None
+            sample_bars = out_aligned
+            if len(sample_bars) > 400:
+                step = max(1, len(sample_bars) // 400)
+                sample_bars = sample_bars[::step]
+            implied_samples: list[float] = []
+            for ts_s, b1_s, b2_s in sample_bars:
+                if cfg.spread_type == "Divide":
+                    s_px = (b1_s.close / (b2_s.close if b2_s.close != 0 else 1e-9)) * mult
+                else:
+                    s_px = (b1_s.close - b2_s.close) * mult
+                ir = _calc_implied_rate_pct(s_px, b1_s.close, b2_s.close, ts_s, exp1_ts, exp2_ts, cfg.spread_type, mult)
+                if ir is not None and math.isfinite(ir) and abs(ir) <= 100.0:
+                    implied_samples.append(ir)
+            if len(implied_samples) >= 5:
+                implied_samples.sort()
+                mid_i = len(implied_samples) // 2
+                hist_implied_median = round(
+                    implied_samples[mid_i]
+                    if len(implied_samples) % 2 == 1
+                    else (implied_samples[mid_i - 1] + implied_samples[mid_i]) / 2.0,
+                    2,
+                )
+
             auto_rate_pct, auto_src = resolve_auto_carry_rate(
                 cfg.instrument1, cfg.instrument2, abs(net_days_last), mm_rates
             )
+            s1_up = cfg.instrument1.strip().upper()
+            s2_up = cfg.instrument2.strip().upper()
+            is_calendar = exp1_ts is not None and exp2_ts is not None
+            has_perp = is_perp1 or is_perp2
+            is_usd_metal = any(x.startswith(("GOLD", "SILV", "GD", "SV")) for x in (s1_up, s2_up))
+
             if cfg.fv_rate_mode == "manual":
                 base_rate_pct = float(cfg.fv_manual_rate)
                 rate_src = f"Вручную {base_rate_pct:.2f}%"
-            else:
+            elif cfg.fv_rate_mode == "rusfar":
                 base_rate_pct = auto_rate_pct
                 rate_src = auto_src
+            elif cfg.fv_rate_mode == "funding":
+                if perp_funding_ann_pct is not None:
+                    base_rate_pct = float(perp_funding_ann_pct)
+                    rate_src = f"Фандинг 30д {base_rate_pct:.2f}%"
+                else:
+                    base_rate_pct = auto_rate_pct
+                    rate_src = auto_src
+            elif cfg.fv_rate_mode == "implied_hist":
+                if hist_implied_median is not None:
+                    base_rate_pct = hist_implied_median
+                    rate_src = f"История (медиана) {base_rate_pct:.2f}%"
+                else:
+                    base_rate_pct = auto_rate_pct
+                    rate_src = auto_src
+            else:
+                # Smart auto mode
+                if (has_perp or is_calendar or is_usd_metal) and hist_implied_median is not None:
+                    base_rate_pct = hist_implied_median
+                    rate_src = f"Авто (история) {base_rate_pct:.2f}%"
+                elif has_perp and perp_funding_ann_pct is not None:
+                    base_rate_pct = float(perp_funding_ann_pct)
+                    rate_src = f"Авто (фандинг 30д) {base_rate_pct:.2f}%"
+                else:
+                    base_rate_pct = auto_rate_pct
+                    rate_src = f"Авто ({auto_src})"
+
             eff_rate_pct = base_rate_pct + float(cfg.fv_rate_adj)
             if cfg.fv_rate_adj != 0:
                 rate_src = f"{rate_src} ({cfg.fv_rate_adj:+.2f}%)"
 
             div = float(cfg.fv_dividends)
-            mult = float(cfg.multiplier)
 
             def _calc_fv_at(t_sec: int, px1: float, px2: float, rate_pct: float) -> float:
                 r = rate_pct / 100.0

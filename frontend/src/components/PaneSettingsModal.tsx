@@ -85,9 +85,14 @@ export const PaneSettingsModal: React.FC<Props> = ({ pane, section = 'pair', onC
                     <span>Источник ставки</span>
                     <select
                       value={form.fv_rate_mode ?? 'auto'}
-                      onChange={(e) => set('fv_rate_mode', e.target.value as 'auto' | 'manual')}
+                      onChange={(e) =>
+                        set('fv_rate_mode', e.target.value as 'auto' | 'implied_hist' | 'funding' | 'rusfar' | 'manual')
+                      }
                     >
-                      <option value="auto">Авто (RUSFAR MOEX)</option>
+                      <option value="auto">Авто (умный по типу пары)</option>
+                      <option value="implied_hist">По истории спреда (медиана)</option>
+                      <option value="funding">По фандингу вечного (ср. 30д)</option>
+                      <option value="rusfar">По RUSFAR MOEX (спот)</option>
                       <option value="manual">Вручную (% годовых)</option>
                     </select>
                   </label>

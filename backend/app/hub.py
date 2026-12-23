@@ -689,6 +689,11 @@ class SpreadHub:
                 b2[-1].close if b2 else None,
             )
             pk = spread_pair_key(cfg)
+            perp_ann_pct: float | None = None
+            if m1.is_perpetual:
+                perp_ann_pct = self._funding_monitor.get_perpetual_annualized_funding(cfg.instrument1)
+            elif m2.is_perpetual:
+                perp_ann_pct = self._funding_monitor.get_perpetual_annualized_funding(cfg.instrument2)
             snapshot = compute_spread_snapshot(
                 b1,
                 b2,
@@ -706,6 +711,9 @@ class SpreadHub:
                 expiry1=m1.last_trade_date,
                 expiry2=m2.last_trade_date,
                 mm_rates=self._funding_monitor.get_money_market_rates(),
+                is_perp1=m1.is_perpetual,
+                is_perp2=m2.is_perpetual,
+                perp_funding_ann_pct=perp_ann_pct,
             )
         self._snapshots[pane.id] = snapshot
         return snapshot

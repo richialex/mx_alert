@@ -3169,7 +3169,7 @@ export const SpreadChartPane: React.FC<Props> = React.memo(({
                 )}
                 {indicatorsExpanded && fvEnabled && (
                   <div className={`indicator-legend-row${showFvVisuals ? '' : ' is-hidden'}`}>
-                    <span className="indicator-legend-name">
+                    <span className="indicator-legend-name" title={effectiveFvInfo?.rateSource || undefined}>
                       <strong style={{ color: cfg.fv_color || '#eab308' }}>Fair Value</strong>
                       <span className="indicator-legend-params">
                         {effectiveFvInfo?.hasExpiry ? (

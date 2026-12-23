@@ -108,7 +108,7 @@ export interface SpreadConfig {
 
   fv_enabled?: boolean;
   fv_visible?: boolean;
-  fv_rate_mode?: 'auto' | 'manual';
+  fv_rate_mode?: 'auto' | 'implied_hist' | 'funding' | 'rusfar' | 'manual';
   fv_manual_rate?: number;
   fv_rate_adj?: number;
   fv_dividends?: number;
